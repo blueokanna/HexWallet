@@ -2,116 +2,70 @@
 
 [中文](Security-Model-zh) · [Home](Home)
 
-This page states what the code enforces and where. Every row names the file that implements the
-control; if the file changes, this page is wrong and must be fixed with it.
+The production firmware requires secure custody. The software wallet session is available in host tests with public credentials. The following sections describe the controls and the evidence for each.
 
 ## Assets and boundaries
 
 | Asset | Lives in | Leaves the device? |
 | --- | --- | --- |
-| BIP39 mnemonic | `WalletSession` (host-test builds only) | never |
-| Seed, BIP32 nodes, private keys | `SensitiveValue<T>` on the stack | never |
+| BIP39 mnemonic | Temporary input during setup or host tests | The serial interface rejects mnemonic import and secret export |
+| Software wallet seed | Host-test `WalletSession` RAM | Cleared when the session ends |
 | PIN verifier (`PBKDF2-SHA256(PIN, salt)`) | NVS | never |
-| Review text and approval | RAM + panel | only as the signed payload |
+| Review text and approval | RAM and panel | Serial inspection reports transaction fields. The full review digest stays local. |
 | Link identity key (Ed25519) | NVS | public half only, during pairing |
-| Signed transaction | caller buffer | yes, that is the output |
+| Signed transaction | Caller buffer | Returned to the requesting transport after approval |
 
-Trust boundaries: the MCU is trusted; the host, the phone and everything arriving over serial, USB,
-NFC or Bluetooth is untrusted input; the display and its button are trusted *only if* the review
-seal proves the frame was committed and the approval is unused.
+The firmware trusts the MCU and treats host and phone data as untrusted. The panel driver reports refresh completion. The review seal binds the text to a single authorization. A driver acknowledgement cannot establish what a person actually saw.
 
 ## Controls
 
 | Control | Enforced in | Behaviour |
 | --- | --- | --- |
-| No secret export | `WalletConfig.h` | `#error` if `HEXWALLET_ENABLE_SECRET_EXPORT` is set; there is no runtime path |
-| Authentication | `WalletCli.cpp` | PIN 8–64 chars; verifier = PBKDF2-SHA256, 120000 iterations, 32-byte random salt; unlock = `HMAC-SHA256(verifier, nonce)` compared in constant time; wrong proof clears every pending review and the wallet session |
-| Retry backoff | `WalletCli.cpp` | failures persist in NVS; delay = `1 s << failures`, capped at 10 minutes; `auth begin` is refused while the backoff is active |
-| Session lifetime | `WalletCli.cpp` | 5 minutes of inactivity; `lock` is immediate; both wipe the mnemonic and pending reviews |
-| Transport policy | `WalletTransportPolicy.cpp` | signing/approval require authenticated session + trusted display on every transport; host-only approval exists only for serial and only when compiled in |
-| Review integrity | `TrustAnchor.cpp` | `ReviewSeal` hashes the exact rendered text, is armed only when the panel reports the frame committed, is single-use, and expires with the review |
-| Approval lifetime | `WalletSigning.cpp`, `WalletCli.cpp` | 120 s; expiry clears the session; a rejected review cannot be flipped back to approved |
+| Secret export | `WalletConfig.h` | Enabling `HEXWALLET_ENABLE_SECRET_EXPORT` causes a compile error |
+| Authentication | `WalletCli.cpp` | An 8–64 byte PIN and a random 16-byte salt produce a 32-byte verifier via PBKDF2-HMAC-SHA256 (120,000 iterations by default). The device compares `HMAC-SHA256(verifier, nonce)` in constant time |
+| Challenge | `WalletCli.cpp` | An accepted `auth begin` revokes the previous session and issues a single-use 32-byte nonce. It expires after five minutes by default. Reauthentication preserves the original USB deadline |
+| Retry backoff | `WalletCli.cpp` | Failed proofs increment a persistent NVS counter. The delay starts at two seconds and doubles up to ten minutes. The device refuses `auth begin` during this interval |
+| Session lifetime | `WalletCli.cpp` | `lock` or five minutes of inactivity clears the wallet, TOTP state, phone link and pending reviews. Serial approval checks the current authentication state |
+| Transport policy | `WalletTransportPolicy.cpp`, `WalletConfig.h` | Device signing requires an authenticated session and a trusted display. Only serial host tests can enable host-only confirmation. |
+| Review integrity | `TrustAnchor.cpp`, `WalletUi.cpp` | The request retains the SHA-256 digest of the review. Authorization requires the same digest, a ready display and a fresh, unused seal. |
+| Approval lifetime | `WalletSigning.cpp`, `WalletCli.cpp` | A transaction review expires after 120 seconds. Expired or rejected requests require a new review |
 | Approval consumption | `WalletSigning.cpp` | the approval is consumed before the key is unsealed; a failure after that point does not restore it |
 | Computed fees on Dash | `DashTransaction.cpp` | every input must carry its funding transaction; the txid, output index, amount and script are re-proved, so the fee is computed from proven values instead of accepted from the host. Legacy payloads without proofs are refused with `missing-field` |
 | Output clearing | `SensitiveValue.h` | `SigningOutputGuard` zeroes the caller buffer unless the producer commits a valid, non-zero length |
 | Custody gate | `WalletCustody.cpp` | five facts must all hold; a missing one yields a specific `CustodyBlocker`, never a silent fallback |
-| Boot trust | `TrustAnchor.cpp` | `HEXWALLET_REQUIRE_VERIFIED_BOOT=1` refuses to sign when secure boot or flash encryption is off; "cannot tell" is reported separately from "off" |
+| Boot trust | `TrustAnchor.cpp` | Board 7 requires verified secure boot, a verified boot key policy, Flash encryption and protected credential storage by default |
 | Randomness | `RandomSource.cpp` | per-block health tests + HMAC-SHA256 DRBG; a failed entropy block latches the wallet closed for the boot |
 | One-time signatures | `QrlOtsJournal.cpp` | the OTS leaf is reserved in two redundant slots with read-back proof before signing; torn writes are skipped; unknown state refuses |
 | No network stack | `tests/host/policy_check.ps1` | the build fails if a firmware file includes WiFi, HTTP, TLS, lwIP or esp_netif headers |
 
 ## Key handling
 
-- BIP39: 24 English words, 256-bit entropy, empty passphrase. Word list is compiled in
-  (`word_list.h`); there is no download and no locale switch.
-- BIP32: hardened account level, then the network's own path. Every derivation writes into
-  `SensitiveValue` storage and wipes intermediates.
-- Curve operations run on the worker task so the UI stays alive; the worker holds borrowed
-  pointers, so the caller never returns early (see [Architecture](Architecture)).
-- Wiping uses `mbedtls_platform_zeroize` (or the host equivalent), which is not optimised away.
-- The mnemonic buffer is 256 bytes; a longer import is rejected before anything is written.
+- `WalletSecurity.cpp` supports the English, Simplified Chinese and Traditional Chinese BIP39 lists, 12 to 24 words in steps of three, and an optional passphrase. The host session's default generator selects 24 English words.
+- Software derivation follows the path for the selected network. `SensitiveValue` clears its storage on scope exit. `secure_zero()` uses `mbedtls_platform_zeroize`.
+- `src/EcdsaCurve.h` uses joint scalar multiplication for public ECDSA and BIP 340 verification. Private key and nonce multiplication use `point_mul()`. Point and field operations have data-dependent paths. These tests establish no side-channel resistance.
 
 ## Display and approval
 
-The approval is not a boolean set by the caller. It is produced by the panel callback:
+1. `wallet_ui_show_transaction()` validates glyphs and hashes a random nonce, the number of review labels and their length-prefixed UTF-8 text. The eight hexadecimal characters below the review are a short reference. Requests retain the full 32-byte digest.
+2. For phone transactions, the user selects approval and holds the button for 750 ms. The same input device must start and complete the hold with the display ready. A short press, lost focus or release cancels the hold.
+3. Before authorization, the firmware compares the request digest, checks the eight-character code and hashes the current LVGL labels in order, including fields outside the viewport. A hidden field or digest mismatch invalidates the seal. The signing routine rechecks the session and deadline and consumes the approval before key access.
+4. Serial signing requires the six-digit confirmation code displayed on the device. Serial transactions, Beam exchanges and TOTP requests each retain their own review digest. Closing or replacing the screen invalidates the old review.
 
-1. `wallet_ui_show_transaction()` renders the review text and builds a `ReviewSeal` over it.
-2. The panel driver reports the frame as committed; only then is the seal armed.
-3. The user presses `APPROVE`; the callback marks the session approved.
-4. `wallet_signing_sign()` re-checks the seal (fresh, matched, unused), consumes it, then unseals
-   the key.
+`WalletConfig.h` rejects `HEXWALLET_ALLOW_HOST_ONLY_CONFIRMATION=1` in device builds. A device without a trusted display cannot approve signing. The [phone pairing flow](Phone-Link) verifies a signed challenge. The UI checks the pairing code, full fingerprint and button labels again before delivering local approval. A pairing seal cannot authorize a transaction.
 
-A build without a display therefore has no approval source. Signing over serial is possible only
-with `HEXWALLET_ALLOW_HOST_ONLY_CONFIRMATION=1`, and only for the serial transport; the phone link
-still refuses, because a phone that approves its own request is not a trusted display.
+## Review field validation
 
-## The review is the contract
-
-An adapter fills a `ChainReview`; the screen renders it; the approval seals it. Between those three
-steps sit two failure modes that cost funds, and both are closed in `ChainTransaction.cpp` rather
-than being left to each of the 25 families:
-
-- `chain_review_transaction()` refuses a review whose `symbol`, `recipient`, `amount` or `fee` is
-  empty. An empty recipient prints as a blank line the user can approve over, and the sign path
-  re-reviews and compares two empty strings — which are equal, so the approval would succeed.
-- A field that fills its buffer to the last byte is treated as a truncation and refused. `snprintf`
-  cuts silently, and a truncated recipient is the one mistake this device cannot undo. 136 bytes
-  holds every admitted address form with room to spare (Cardano Shelley base is the longest at 103),
-  so a field at the limit is a bug, not a long address.
-
-The gate is pinned by `run_chain_self_tests()`: it accepts a complete review, rejects each field
-being emptied in turn, and rejects a 135-byte recipient while accepting 134.
+`ChainTransaction.cpp` validates `symbol`, `recipient`, `amount` and `fee` for adapters that use `ChainReview`. It rejects empty fields and values that reach the last available byte, where truncation may have occurred. `run_chain_self_tests()` verifies the boundary for the 136-byte recipient buffer. A 134-byte address passes and a 135-byte address fails.
 
 ## Power and the signing surface
 
-A signature is the most expensive thing this device does: the radio, the panel and the MCU all draw
-at once, and the IR drop of that burst is what actually ends a session on a nearly empty cell.
-`BatteryMonitor.cpp` therefore owns the decision, not each adapter:
-
-- The ADC is read at most every 5 s into a five-sample ring, and the level comes from the **median**,
-  so one conversion skewed by a USB plug-in or a panel refresh cannot move it.
-- `Critical` (≤ 3350 mV) closes `SigningRequest` and `ApprovalResponse` in
-  `wallet_transport_allows()`, on every transport. Read-only operations stay open, so the catalog
-  and `status` still answer.
-- Recovery needs 60 mV above a threshold before the level improves; without that band a pack sitting
-  on the boundary flaps between states on ADC noise.
-- A board with no divider reports `Unknown`, and `Unknown` never blocks signing — a USB-powered unit
-  must not refuse work because it cannot see a battery.
-- `status` prints `battery=<mV> <level>` so the reason a review was refused is visible without a
-  debugger.
+`BatteryMonitor.cpp` samples at intervals of at least five seconds and uses the median of up to five readings. A level of `Critical` (≤ 3,350 mV) blocks `SigningRequest` and `ApprovalResponse` across transports. Recovery requires more than 60 mV above the threshold. `Unknown` does not trigger this block. `status` reports `battery=<mV> <level>`.
 
 Board 7 puts the monochrome panel to sleep after 30 seconds without a changed frame. Power-rail behavior, actual current and wake latency still require measurements on this board. [Boards and display](Boards-and-Display)
 
 ## Secure element status
 
-The SE051 path is implemented up to an authenticated channel and applet commands, and tested
-against a mock transport. It is **not** a signing backend: `secure_custody_backend_ready()` is false
-because `wallet_uses_handles` is false — derivation and signing still take a plaintext seed in MCU
-RAM. With `HEXWALLET_REQUIRE_SECURE_CUSTODY=1` (device default), `WalletSession` compiles to
-refusals, so no device build can generate, import or sign with a wallet today.
-
-That is deliberate. A wallet that reports "secure element custody" while the seed sits in RAM is
-worse than one that says it is unfinished.
+The SE051 channel and selected applet commands have mock-transport coverage. The wallet layer still requires a plaintext seed for software derivation and signing. `wallet_uses_handles` is false, so `secure_custody_backend_ready()` remains false even with an authenticated channel. Device builds require `HEXWALLET_REQUIRE_SECURE_CUSTODY=1`. `WalletSession` refuses generation, import and key access until non-exportable key handles are integrated.
 
 ## What is verified, and how
 
@@ -123,6 +77,8 @@ worse than one that says it is unfinished.
 | custody gate blocker order | `run_custody_self_tests()` |
 | RNG health rules and DRBG separation | `run_random_source_self_tests()` |
 | review seal single use | `run_trust_anchor_self_tests()` |
+| Rendered labels, amount replacement and hold behavior | `tests/host/ui_check.ps1` |
+| Signature vectors, revalidation and production custody refusal | `tests/host/build_chain_native.ps1` |
 | output buffer cleared on failure | host signing tests in `host_test_main.cpp` |
 | QRL one-time index reservation | `qrl-ots` checks in the host suite |
 

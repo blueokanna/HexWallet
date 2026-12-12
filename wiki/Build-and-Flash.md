@@ -59,11 +59,19 @@ The three flags that matter most:
 | --- | --- |
 | `HEXWALLET_BOARD` | selects pins, panel and defaults |
 | `HEXWALLET_ENABLE_LVGL` | `0` drops the whole UI; implied by board 6 |
-| `HEXWALLET_ALLOW_HOST_ONLY_CONFIRMATION` | `1` lets a display-less build approve over serial; still serial-only |
+| `HEXWALLET_ALLOW_HOST_ONLY_CONFIRMATION` | Only host tests may enable serial confirmation without a display. Device builds reject `1` at compile time |
 
 ## Flash layout
 
-Select the Board 7 partition table by installed NOR capacity. The default is 32 MiB. The original PCB specifies a 64 Mbit WT25Q64X at U7, which takes the 8 MiB profile when populated. Build for that part and native USB Serial/JTAG with `./tools/build_p4_board.ps1 -FlashSizeMiB 8 -UsbSerialJtag`. Both profiles produce an 8,388,608-byte factory image for address zero. The OTA slots at `0x10000` and `0x410000` each hold 3,932,160 bytes. LittleFS occupies 128 KiB at `0x7d0000` on the 8 MiB board and 24 MiB at `0x800000` on the 32 MiB board. The stock SDK produces a diagnostic image with credential provisioning disabled.
+Select the Board 7 partition table by installed NOR capacity, then select the panel and serial interface. The original PCB specifies a 64 Mbit WT25Q64X at U7. The [COM6 assembly](validation#com6-bring-up) has an 8 MiB W25Q64JV and an E029A01N16C355 panel. If using the isolated checkout from the README, also pass `-Lvgl $env:HEXWALLET_LVGL_DIR`.
+
+| Configuration | `tools/build_p4_board.ps1` arguments | Output directory |
+| --- | --- | --- |
+| 32 MiB, SSD1680, UART | `-FlashSizeMiB 32` | `build/hexwallet-p4-v3` |
+| 8 MiB, SSD1680, UART | `-FlashSizeMiB 8` | `build/hexwallet-p4-v3-8mb` |
+| 8 MiB, N16, USB Serial/JTAG | `-FlashSizeMiB 8 -UsbSerialJtag -E029A01N16C355` | `build/hexwallet-p4-v3-8mb-usb-n16c355` |
+
+Both layouts produce an 8,388,608-byte factory image for address zero. The OTA slots at `0x10000` and `0x410000` each hold 3,932,160 bytes. LittleFS occupies 128 KiB at `0x7d0000` on the 8 MiB board and 24 MiB at `0x800000` on the 32 MiB board. The stock SDK produces a diagnostic image with credential provisioning disabled.
 
 With U7 unpopulated, the P4 ROM can still load a diagnostic into internal SRAM over USB. Persistent boot of the wallet image requires external flash. See the [SRAM probe](../tools/p4_ram_probe/README.md) for P4 v3.1–v3.99.
 
@@ -103,26 +111,15 @@ arduino-cli upload -p COM7 --fqbn esp32:esp32:esp32s3:PartitionScheme=min_spiffs
 
 This upload command matches the S3 display build above. For another profile, use exactly the same FQBN and artifacts as its compile command.
 
-Serial console: 115200 baud, 8N1. On boot the firmware prints the board name, the self-test
-results and `HexWallet authenticated CLI ready; use help`.
+Use 115200 baud, 8N1 for UART. The stock Board 7 build reports `INFO diagnostic CLI only; protected credential storage unavailable`. Builds with accessible credential storage report `HexWallet authenticated CLI ready; use help` after successful initialization. This message indicates that the authentication service is ready. The session starts locked.
 
 ## Secure boot, flash encryption, eFuses
 
-Read this before touching eFuses:
-
-- Validate the recovery image, the signing-key backup and the rollback path on a sacrificial board
-  first. A wrong eFuse cannot be undone by an OTA update.
-- `HEXWALLET_REQUIRE_VERIFIED_BOOT` defaults to 0. Setting it to 1 enforces the secure-boot and flash-encryption checks; it does not burn eFuses or replace custody and local-review checks. The custody backend remains unintegrated, so disabling boot checks does not make device wallet operations available.
-- Flash encryption without secure boot protects data at rest, not code authenticity.
-- The app reports `running_from_ota_slot` but does not implement anti-rollback; that is a bootloader
-  setting.
+- Validate recovery, signing-key backups and rollback on a test board before programming irreversible eFuses.
+- `HEXWALLET_REQUIRE_VERIFIED_BOOT` defaults to `1` on Board 7 and `0` on the other profiles. When enabled, signing requires verified secure boot, a verified boot key policy, Flash encryption and protected credential storage. The macro does not program eFuses. Custody and local review remain mandatory.
+- Flash encryption protects data at rest. Secure boot verifies code authenticity. Board 7 also requires encrypted NVS for credential storage.
+- The application reports `running_from_ota_slot`. The bootloader controls anti-rollback.
 
 ## Sizing notes
 
-The full vector suite is compiled out of device images by default (`HEXWALLET_DEVICE_SELF_TESTS=0`):
-461 KiB of `.bss` does not fit a 320 KiB DRAM segment alongside the wallet. CI runs those vectors on
-the host. On a bench unit, enable them with `-DHEXWALLET_DEVICE_SELF_TESTS=1` and expect a large
-image.
-
-The crypto worker gets a 24 KiB stack and a 120 s job timeout; the loop task gets 32 KiB. If you
-raise a buffer, check the high-water mark via `wallet_worker_stack_free()` rather than guessing.
+Device builds omit the full vector suite by default (`HEXWALLET_DEVICE_SELF_TESTS=0`). CI runs it on the host. The crypto worker defaults to a 24 KiB stack and a 120-second job timeout. The loop task has a 32 KiB stack. Use `wallet_worker_stack_free()` on hardware to check the worker's remaining stack after exercising memory-intensive operations.

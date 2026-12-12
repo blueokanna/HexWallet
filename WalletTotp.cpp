@@ -28,11 +28,13 @@ namespace hexwallet
     uint8_t pending_slot = 0;
     uint64_t pending_time = 0;
     uint64_t pending_started = 0;
+    uint8_t pending_display_digest[kReviewSealSize]{};
     uint64_t code_expires = 0;
     uint64_t now_ms() { return static_cast<uint64_t>(esp_timer_get_time()) / 1000U; }
     void clear_pending()
     {
       secure_zero(pending_uri, sizeof(pending_uri));
+      secure_zero(pending_display_digest, sizeof(pending_display_digest));
       pending_uri_size = 0;
       pending_slot = 0;
       pending_time = pending_started = 0;
@@ -49,7 +51,7 @@ namespace hexwallet
       if (action == Action::None)
         return;
       const bool authorized = approved && wallet_cli_is_authenticated() &&
-                              now_ms() - pending_started < 120000 && wallet_ui_review_authorize();
+                              now_ms() - pending_started < 120000 && wallet_ui_review_authorize(pending_display_digest);
       bool ok = false;
       bool shown = false;
       if (authorized)
@@ -116,8 +118,7 @@ namespace hexwallet
       pending_started = now_ms();
       wallet_ui_set_decision_callback(decision);
       wallet_ui_show_transaction(r);
-      char seal[9];
-      if (!wallet_ui_review_seal_code(seal))
+      if (!wallet_ui_review_digest(pending_display_digest))
       {
         clear_pending();
         wallet_ui_set_decision_callback(nullptr);

@@ -4,9 +4,13 @@
 // Only local, deterministic test keys are used. No RPC connection is required.
 const assert = require('node:assert/strict');
 const {execFileSync, spawnSync} = require('node:child_process');
-const {createHash, createHmac} = require('node:crypto');
+const {createHash, createHmac, webcrypto} = require('node:crypto');
 const path = require('node:path');
 const {getBytes, HDNodeWallet, Interface, Mnemonic, Transaction} = require('ethers');
+const {secp256k1} = require('@noble/curves/secp256k1.js');
+const {blake2b} = require('@noble/hashes/blake2.js');
+const {base58xrp} = require('@scure/base');
+const {BinaryWriter} = require('cosmjs-types/binary');
 const {DirectSecp256k1Wallet, encodePubkey, makeAuthInfoBytes, makeSignDoc} = require('@cosmjs/proto-signing');
 const {TxBody, TxRaw} = require('cosmjs-types/cosmos/tx/v1beta1/tx');
 const {MsgSend} = require('cosmjs-types/cosmos/bank/v1beta1/tx');
@@ -62,6 +66,7 @@ async function evmCatalog() {
       }
       const fields = phone(id, unsigned).split('\n');
       for (const field of [`path=${hdPath}`, `address=${wallet.address.toLowerCase()}`, `CHAIN ID ${chainId}`, to,
+        `${symbol} #${chainId}`, 'MAX GAS FEE', 'VALUE + MAX GAS', `0.125042 ${symbol}`,
         `0.125 ${symbol}`, `0.000042 ${symbol}`, `signed=${(await wallet.signTransaction(tx)).slice(2)}`])
         assert.ok(fields.includes(field), `${id} type ${type} missing ${field}`);
       ++signedCount;
@@ -76,8 +81,84 @@ async function evmCatalog() {
   console.log(`EVM catalog: ${rows.length} profiles, ${signedCount} native transfer signatures matched ethers`);
 }
 
+function xrpReview() {
+  const wallet = HDNodeWallet.fromSeed(seed).derivePath(`m/44'/144'/0'/0/${index}`);
+  const pub = Buffer.from(getBytes(wallet.publicKey));
+  const source = createHash('ripemd160').update(sha256(pub)).digest();
+  const address = account => {
+    const data = Buffer.concat([Buffer.of(0), account]);
+    return base58xrp.encode(Buffer.concat([data, sha256(sha256(data)).subarray(0, 4)]));
+  };
+  const payment = Buffer.alloc(50);
+  payment[0] = 1;
+  payment.writeBigUInt64BE(1000000n, 2);
+  payment.writeBigUInt64BE(10n, 10);
+  payment.writeUInt32BE(1, 18);
+  payment.writeUInt32BE(100, 22);
+  payment.fill(0x11, 30);
+  const destination = payment.subarray(30);
+  for (const tag of [null, 0, 42]) {
+    payment[1] = Number(tag !== null);
+    payment.writeUInt32BE(tag ?? 0, 26);
+    const review = phone('xrp', payment.toString('hex'));
+    // XRPL canonical Payment fields through SigningPubKey, then Account and Destination.
+    const tagField = tag === null ? '' : '2e' + tag.toString(16).padStart(8, '0');
+    const prefix = Buffer.from(`12000022800000002400000001${tagField}201b00000064` +
+      `6140000000000f424068400000000000000a7321${pub.toString('hex')}`, 'hex');
+    const suffix = Buffer.concat([Buffer.of(0x81, 20), source, Buffer.of(0x83, 20), destination]);
+    const digest = createHash('sha512').update('STX\0').update(prefix).update(suffix).digest().subarray(0, 32);
+    for (const field of ['1.000000 XRP', '0.000010 XRP', '1.000010 XRP', address(source), address(destination), digest.toString('hex')])
+      assert.ok(review.split('\n').includes(field), `XRP review missing ${field}`);
+    assert.equal(review.includes('DESTINATION TAG\n'), tag !== null);
+    if (tag !== null) assert.ok(review.includes(`DESTINATION TAG\n${tag}\n`));
+    const signed = Buffer.from(/^signed=([a-f0-9]+)$/m.exec(review)[1], 'hex');
+    const der = signed.subarray(prefix.length + 2, signed.length - suffix.length);
+    assert.deepEqual(signed, Buffer.concat([prefix, Buffer.of(0x74, der.length), der, suffix]));
+    assert.ok(secp256k1.verify(der, digest, pub, {format: 'der', prehash: false, lowS: true}));
+  }
+  payment[1] = 0;
+  assert.ok(phone('xrp', payment.toString('hex'), 'refusal').includes('refusal='));
+  console.log('XRP payment addresses, total debit, optional tags, signed bytes and low-S DER signatures matched');
+}
+
+function tron() {
+  const wallet = HDNodeWallet.fromSeed(seed).derivePath(`m/44'/195'/0'/0/${index}`);
+  const owner = Buffer.from('41' + wallet.address.slice(2), 'hex');
+  const to = Buffer.from('41' + '11'.repeat(20), 'hex');
+  const usdt = Buffer.from('41a614f803b6fd780986a42c78ec9c7f77e6ded13c', 'hex');
+  const abi = new Interface(['function transfer(address,uint256)']);
+  const call = getBytes(abi.encodeFunctionData('transfer', ['0x' + '11'.repeat(20), 25000000]));
+  const cases = [
+    [1, 'TransferContract', new BinaryWriter().tag(1, 2).bytes(owner).tag(2, 2).bytes(to).tag(3, 0).uint64(1500000), '1.500000 TRX'],
+    [2, 'TransferAssetContract', new BinaryWriter().tag(1, 2).string('1002000').tag(2, 2).bytes(owner).tag(3, 2).bytes(to).tag(4, 0).uint64(1), '0.000001 BTT'],
+    [31, 'TriggerSmartContract', new BinaryWriter().tag(1, 2).bytes(owner).tag(2, 2).bytes(usdt).tag(4, 2).bytes(call), '25.000000 USDT'],
+  ];
+  for (const [kind, name, fields, amount] of cases) {
+    const any = new BinaryWriter().tag(1, 2).string('type.googleapis.com/protocol.' + name).tag(2, 2).bytes(fields.finish());
+    const contract = new BinaryWriter().tag(1, 0).uint32(kind).tag(2, 2).bytes(any.finish());
+    const raw = new BinaryWriter().tag(1, 2).bytes(Buffer.from('1234', 'hex')).tag(4, 2).bytes(Buffer.alloc(8, 1))
+      .tag(8, 0).uint64(1900000060000).tag(10, 2).string('test payment').tag(11, 2).bytes(contract.finish()).tag(14, 0).uint64(1900000000000);
+    if (kind === 31) raw.tag(18, 0).uint64(30000000);
+    const wire = Buffer.from(raw.finish());
+    const txid = createHash('sha256').update(wire).digest('hex');
+    const lines = phone('trx', wire.toString('hex')).split('\n');
+    const fee = kind === 31 ? ['ENERGY FEE LIMIT', '30.000000 TRX'] : ['FEE SET ON CHAIN', 'TRX'];
+    for (const field of [...fee, amount, txid, 'test payment', `signed=${wallet.signingKey.sign('0x' + txid).serialized.slice(2)}`])
+      assert.ok(lines.includes(field), `${name} missing ${field}`);
+    assert.ok(lines.every(line => !line.includes(' sat')));
+  }
+  console.log('TRON native, TRC-10 and TRC-20: review fields, full txid and recoverable signature matched');
+}
+
 async function ethereum() {
   const wallet = HDNodeWallet.fromSeed(seed).derivePath(`m/44'/60'/0'/0/${index}`);
+  const transfer = {type: 2, chainId: 1, nonce: 3, gasLimit: 21000n, value: 50000000000000000n,
+    maxFeePerGas: 20000000000n, maxPriorityFeePerGas: 1000000000n, to: '0x70997970C51812dc3A010C7d01b50e0d17dc79C8'};
+  const preview = phone('eth', Transaction.from(transfer).unsignedSerialized.slice(2));
+  for (const field of ['ETH #1\nMAX GAS FEE\n0.00042 ETH\nVALUE + MAX GAS\n0.05042 ETH',
+    `EIP-1559\nCHAIN ID 1\nFROM\n${wallet.address.toLowerCase()}\nNONCE 3\nGAS LIMIT 21000\nMAX GAS PRICE 20000000000 WEI\nMAX PRIORITY 1000000000 WEI`,
+    `0.05 ETH\n${transfer.to.toLowerCase()}\nNATIVE TRANSFER`, `signed=${(await wallet.signTransaction(transfer)).slice(2)}`])
+    assert.ok(preview.includes(field), `EIP-1559 panel fixture missing ${field}`);
   const lido = '0xae7ab96520de3a18e5e111b5eaab095312d7fe84';
   const router = '0x7a250d5630b4cf539739df2c5dacb4c659f2488d';
   const path = ['0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2', '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48'];
@@ -140,16 +221,121 @@ async function ethereum() {
     assert.ok(nftReview.includes(text), text);
 }
 
-async function solana() {
+function ed25519Child(coin, suffix = [0, 0, index]) {
   const hmac = (key, data) => createHmac('sha512', key).update(data).digest();
   let node = hmac('ed25519 seed', seed);
-  for (const segment of [44, 501, 0, 0, index]) {
+  for (const segment of [44, coin, ...suffix]) {
     const input = Buffer.alloc(37);
     node.copy(input, 1, 0, 32);
     input.writeUInt32BE(0x80000000 + segment, 33);
     node = hmac(node.subarray(32), input);
   }
-  const payer = await createKeyPairSignerFromPrivateKeyBytes(node.subarray(0, 32));
+  return node.subarray(0, 32);
+}
+
+async function algorand() {
+  const payer = await createKeyPairSignerFromPrivateKeyBytes(ed25519Child(283));
+  const sender = bs58.decode(payer.address).toString('hex');
+  const receiver = '11'.repeat(32);
+  // Canonical MessagePack fields in key order. Fee 1000 microAlgos, rounds 1-100.
+  const common = 'a3666565cd03e8a2667601a26768c420' +
+    'c061c4d8fc1dbdded2d7604be4568e3f6d041987ac37bde4b620b5ab39248adf' + 'a26c7664';
+  const suffix = `a3736e64c420${sender}a474797065`;
+  const pay = amount => `88a3616d74${amount}${common}a3726376c420${receiver}${suffix}a3706179`;
+  const asset = (prefix, to) => `${prefix}a461726376c420${to}${common}${suffix}a56178666572a4786169642a`;
+  for (const [wire, value, role, summary] of [
+    [pay('ce0012d687'), '1.234567 ALGO', 'EXTERNAL', '1.235567 ALGO'],
+    [asset('89a461616d7407', receiver), '7 RAW UNITS', 'EXTERNAL', 'ALGORAND MAINNET'],
+    [asset('88', sender), '0 RAW UNITS', 'OWN ACCOUNT', 'ALGORAND MAINNET'],
+  ]) {
+    const review = phone('algo', wire);
+    assert.ok(review.includes(`ALGORAND\nFEE\n0.001000 ALGO\n${summary}\n`));
+    for (const text of [value, role]) assert.ok(review.split('\n').includes(text), text);
+    const signed = /^signed=82a3736967c440([a-f0-9]{128})a374786e([a-f0-9]+)$/m.exec(review);
+    assert.ok(signed && signed[2] === wire);
+    assert.ok(await webcrypto.subtle.verify('Ed25519', payer.keyPair.publicKey, Buffer.from(signed[1], 'hex'),
+      Buffer.from('5458' + wire, 'hex')));
+  }
+  reject(['phone-review', 'algo', pay('cfffffffffffffffff'), 'approve']);
+  console.log('Algorand payment, ASA transfer and opt-in: reviewed amounts and SignedTxn Ed25519 signatures matched');
+}
+
+const sha256 = data => createHash('sha256').update(data).digest();
+
+async function verifyEd25519Envelope(review, payer, prefix, digest) {
+  const signed = Buffer.from(/^signed=([a-f0-9]+)$/m.exec(review)[1], 'hex');
+  assert.equal(signed.length, prefix.length + 64);
+  assert.deepEqual(signed.subarray(0, prefix.length), prefix);
+  assert.ok(await webcrypto.subtle.verify('Ed25519', payer.keyPair.publicKey, signed.subarray(-64), digest));
+}
+
+async function near() {
+  const payer = await createKeyPairSignerFromPrivateKeyBytes(ed25519Child(397, [index]));
+  const key = bs58.decode(payer.address);
+  const le = (value, width) => Buffer.from(value.toString(16).padStart(width * 2, '0'), 'hex').reverse();
+  const account = name => Buffer.concat([le(name.length, 4), Buffer.from(name)]);
+  const transfer = amount => Buffer.concat([Buffer.from([3]), le(amount, 16)]);
+  const wire = first => Buffer.concat([account(key.toString('hex')), Buffer.of(0), key, le(14, 8),
+    account('alice.near'), Buffer.alloc(32, 1), le(2, 4), transfer(first), transfer(1n)]);
+  const tx = wire(10n ** 24n);
+  const review = phone('near', tx.toString('hex'));
+  assert.ok(review.includes('NEAR\nNETWORK FEE\nNOT IN TRANSACTION\nTRANSFER TOTAL\n1.000000000000000000000001 NEAR\n'));
+  for (const [position, value] of [[1, '1.000000000000000000000000'], [2, '0.000000000000000000000001']])
+    assert.ok(review.includes(`${value} NEAR\nalice.near\nEXTERNAL\nTRANSFER ${position}/2\n`));
+  await verifyEd25519Envelope(review, payer, Buffer.concat([tx, Buffer.of(0)]), sha256(tx));
+  assert.ok(phone('near', wire((1n << 128n) - 1n).toString('hex'), 'refusal').includes('refusal='));
+  console.log('NEAR Borsh transfers, yoctoNEAR precision, total overflow and Ed25519 signature matched');
+}
+
+async function tezos() {
+  const payer = await createKeyPairSignerFromPrivateKeyBytes(ed25519Child(1729));
+  const source = blake2b(bs58.decode(payer.address), {dkLen: 20});
+  const to = Buffer.alloc(20, 0x11);
+  const tz1 = Buffer.concat([Buffer.of(6, 161, 159), to]);
+  const recipient = bs58.encode(Buffer.concat([tz1, sha256(sha256(tz1)).subarray(0, 4)]));
+  function natural(value) {
+    const encoded = [];
+    while (value >= 128) {
+      encoded.push(128 | (value & 127));
+      value = Math.floor(value / 128);
+    }
+    return Buffer.from([...encoded, value]);
+  }
+  const payment = (counter, amount) => Buffer.concat([Buffer.of(108, 0), source, natural(1500),
+    natural(counter), natural(10400), natural(257), natural(amount), Buffer.of(0, 0), to, Buffer.of(0)]);
+  const wire = second => Buffer.concat([Buffer.alloc(32, 1), payment(10, 1234567), payment(second, 2000000)]);
+  const tx = wire(11);
+  const review = phone('xtz', tx.toString('hex'));
+  assert.ok(review.includes('TEZOS\nOPERATION FEES\n0.003000 XTZ\nTRANSFER TOTAL\n3.234567 XTZ\n'));
+  for (const [counter, amount] of [[10, '1.234567'], [11, '2.000000']])
+    assert.ok(review.includes(`${amount} XTZ\n${recipient}\nEXTERNAL\nNATIVE TRANSFER\nCOUNTER ${counter}\nFEE 1500 mutez\n`));
+  await verifyEd25519Envelope(review, payer, tx, blake2b(Buffer.concat([Buffer.of(3), tx]), {dkLen: 32}));
+  assert.ok(phone('xtz', wire(12).toString('hex'), 'refusal').includes('refusal='));
+  console.log('Tezos transfer totals, operation fees, counters and watermarked Ed25519 signature matched');
+}
+
+async function stellar() {
+  const payer = await createKeyPairSignerFromPrivateKeyBytes(ed25519Child(148, [index]));
+  const key = bs58.decode(payer.address);
+  const u32 = value => { const data = Buffer.alloc(4); data.writeUInt32BE(value); return data; };
+  const u64 = value => { const data = Buffer.alloc(8); data.writeBigUInt64BE(BigInt(value)); return data; };
+  const network = sha256('Public Global Stellar Network ; September 2015');
+  // ENVELOPE_TYPE_TX, PRECOND_TIME, MEMO_NONE, PAYMENT with native XLM, empty extension.
+  const body = Buffer.concat([u32(2), u32(0), key, u32(100), u64(3), u32(1), u64(10), u64(1000),
+    u32(0), u32(1), u32(0), u32(1), u32(0), Buffer.alloc(32, 0x11), u32(0), u64(12345678), u32(0)]);
+  const wire = Buffer.concat([network, body, u32(0)]);
+  const review = phone('xlm', wire.toString('hex'));
+  assert.ok(review.includes('STELLAR\nMAX FEE\n0.0000100 XLM\nSTELLAR PUBLIC NETWORK\n'));
+  assert.ok(review.includes('1.2345678 XLM\nGAIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCF6M\nPAYMENT\nNATIVE XLM\n'));
+  const prefix = Buffer.concat([body, u32(1), key.subarray(-4), u32(64)]);
+  await verifyEd25519Envelope(review, payer, prefix, sha256(Buffer.concat([network, body])));
+  wire[0] ^= 1;
+  assert.ok(phone('xlm', wire.toString('hex'), 'refusal').includes('refusal='));
+  console.log('Stellar XDR payment, maximum fee, network binding and decorated Ed25519 signature matched');
+}
+
+async function solana() {
+  const payer = await createKeyPairSignerFromPrivateKeyBytes(ed25519Child(501));
   const keys = await Promise.all(Array.from({length: 12}, async (_, i) =>
     (await createKeyPairSignerFromPrivateKeyBytes(Buffer.alloc(32, i + 1))).address));
   const stake = {stake: keys[0], stakeAuthority: payer, vote: keys[1]};
@@ -176,7 +362,8 @@ async function solana() {
     [classicSwap, [...swapReview, `SWAP PROGRAM\n${classicSwap.programAddress}`]],
     [{...classicSwap, programAddress: orca}, [...swapReview, `SWAP PROGRAM\n${orca}`]],
     [getTransferCheckedInstruction({source: keys[2], mint: keys[8], destination: keys[5], authority: payer, amount: 1n, decimals: 0}),
-      [`SPL TOKEN MINT\n${keys[8]}`, `FROM TOKEN ACCOUNT\n${keys[2]}`, keys[5], 'RAW UNITS: 1\nDECIMALS: 0']],
+      [`SPL TOKEN MINT\n${keys[8]}`, `FROM TOKEN ACCOUNT\n${keys[2]}`, keys[5], 'RAW UNITS: 1\nDECIMALS: 0',
+       'EST. FEE\n0.000005000 SOL\nEST. SOL ONLY\n0.000005000 SOL']],
   ]) {
     for (const v0 of [false, true]) {
       const m = message(ix, v0);
@@ -338,5 +525,7 @@ async function cosmos() {
   }
 }
 
-evmCatalog().then(ethereum).then(solana).then(cosmos).then(() => console.log('EVM, Solana and Cosmos SDK signature checks and ETH/SOL RPC broadcast checks passed'))
+evmCatalog().then(ethereum).then(tron).then(xrpReview).then(algorand).then(near).then(tezos).then(stellar)
+  .then(solana).then(cosmos)
+  .then(() => console.log('Protocol reviews, signatures and simulated ETH/SOL RPC checks passed'))
   .catch(error => { console.error(error); process.exitCode = 1; });

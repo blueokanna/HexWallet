@@ -34,8 +34,17 @@ Quantus accepts `call || extra || implicit` for mainnet spec 153 and transaction
   (`kChainMaxPayload`), phone `BEGIN_SIGN` payload 16384 bytes.
 - The device returns a signed transaction, never a bare signature, except where an adapter is
   defined that way (HIVE returns a 65-byte graphene signature, XRP returns the signed binary).
-- Every value, fee and nonce is host-supplied. The device checks internal consistency and wallet
-  ownership, not existence on chain.
+- The host supplies transaction inputs. The device checks their internal consistency and wallet ownership. The node must confirm the current chain state.
+
+## Amounts and fees on the display
+
+| Network | Review fields |
+| --- | --- |
+| XRP and Algorand | Native payment totals include the fee. Algorand asset transfers and opt-ins show the asset quantity and ALGO fee separately. |
+| TRON | Native and TRC-10 fees settle in TRX according to network rules and available resources. TRC-20, TRC-721 and TRC-1155 calls show the energy fee limit. The review includes the sender, expiry and all 32 bytes of the transaction ID. |
+| Solana | Transfer totals include the estimated fee. If a transfer uses tokens, the subtotal covers only SOL. Each token amount appears next to its destination account. |
+| NEAR and Tezos | The transfer total excludes fees. NEAR omits the network fee from the signed request. Tezos operation fees appear separately. |
+| Stellar | Each operation identifies its asset and amount. The transaction shows the maximum fee in XLM. |
 
 ## Beam
 
@@ -75,12 +84,9 @@ signers. Signature types honoured: legacy, BIP143 and Taproot key-path; sighash 
 (type `0x02`). The `chainId` must match the network profile, or the request is refused before any
 signing.
 
-The review shows `to`, `value`, `gas`, the fee ceiling, and either a decoded registered token call or
-the full calldata with its keccak-256. Contract creation shows the address it will produce.
-`evm sign <code>` returns the signed RLP plus `tx-hash`.
+Phone and serial reviews show the network symbol, chain ID, operation, destination, amount and maximum gas fee. For native payments, `VALUE + MAX GAS` adds the transfer value and the gas ceiling using checked 256-bit arithmetic. This subtotal excludes additional network charges such as rollup data fees. The [gallery](UI-Gallery) shows a 0.05 ETH transfer with a 0.00042 ETH gas ceiling and a 0.05042 ETH subtotal.
 
-There is no "trusted token list on the host" path: a token is decoded only if its contract is
-registered in the firmware or declared by the user on the device.
+Details include the sender, nonce, gas limit and gas price fields. The firmware decodes supported calls and flags opaque code for independent inspection. For opaque calls the amount covers only native call value. Token labels come from the firmware registry or the device's user declarations. `evm sign <code>` returns the signed RLP and `tx-hash`.
 
 ## Kaspa
 
@@ -100,8 +106,9 @@ u8  output_count
 output_count * { u64 value, u16 script_version, u8 script_size + script }
 ```
 
-Each input carries the value and script of the prevout it spends, so the device can recompute the
-fee and the KIP-0009 masses without a node. `kaspa sign <code>` returns the signed v0 transaction.
+The device computes the fee and KIP-0009 masses from the supplied prevout values and scripts. It accepts up to 8 wallet-owned P2PK inputs and 16 P2PK or P2SH outputs. Both output types use `script_version = 0`. Address version 8 identifies P2SH only in the checksummed address. The payload must be empty.
+
+Phone and serial reviews show each output address, script type and amount. Amounts and fees use eight decimal places in KAS. `kaspa sign <code>` returns the signed v0 transaction.
 
 ## Zcash
 

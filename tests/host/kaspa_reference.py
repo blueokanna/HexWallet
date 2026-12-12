@@ -96,7 +96,7 @@ def sighash(tx, index, hash_type, amount, input_script):
 
 
 def masses(tx, amounts):
-    # These cases use ordinary P2PK scripts (plurality 1) throughout.
+    # The P2PK and P2SH scripts in these cases have plurality 1.
     size = 94 + sum(52 + len(i.signatureScript) for i in tx.inputs)
     size += sum(18 + len(o.scriptPublicKey.script) for o in tx.outputs) + len(tx.payload)
     compute = size + sum(2 + len(o.scriptPublicKey.script) for o in tx.outputs) * 10
@@ -180,6 +180,52 @@ def selftest_wire():
     return tx.SerializeToString(deterministic=True)
 
 
+def mixed_payment(probe):
+    # ethers HDNodeWallet, public BIP39 abandon ... about, m/44'/111111'/0'/0/3.
+    public = bytes.fromhex('1d3a515c7ada046108e8c59ba8d49dcffdd9024a2b30748762fe50a4bea75d17')
+    owner = b'\x20' + public + b'\xac'
+    p2pk = b'\x20' + G[0].to_bytes(32, 'big') + b'\xac'
+    # rusty-kaspa crypto/txscript/src/script_class.rs, valid scripthash script.
+    p2sh = bytes.fromhex('aa204a23f5eef4b2dead811c7efb4f1afbd8df845e804b6c36a4001fc096e13f815187')
+    amount, previous = 200000000, b'\x01' * 32
+
+    def request(script=owner, recipient=p2sh, version=0):
+        header = struct.pack('<HQBB32sIQQHB', 0, 0, 0, 1, previous, 7, 0, amount, 0, len(script))
+        path_and_count = struct.pack('<IBIBB', 0, 0, 3, 1, 2)
+        first = struct.pack('<QHB', 120000000, version, len(recipient)) + recipient
+        second = struct.pack('<QHB', 79990000, 0, len(p2pk)) + p2pk
+        return header + script + path_and_count + first + second
+
+    def review(payload, mode):
+        return subprocess.check_output([str(probe), 'phone-review', 'kas', payload.hex(), mode], text=True).splitlines()
+
+    for invalid in (request(version=8), request(recipient=p2sh[:-1] + b'\xac'), request(script=p2sh)):
+        assert review(invalid, 'refusal')[-1].startswith('refusal=')
+    for mode in ('reject', 'expire', 'stale-page'):
+        assert not any(line.startswith('signed=') for line in review(request(), mode))
+    fields = review(request(), 'approve')
+    assert fields[1:-1] == ["path=m/44'/111111'/0'/0/3", 'KASPA', 'FEE', '0.00010000 KAS',
+                            '1.20000000 KAS', 'kaspa:pp9z8a0w7jedatvpr3l0knc6l0vdlpz7sp9kcd4yqq0up9hp87q4zdldq9cp5',
+                            'KASPA P2SH', '0.79990000 KAS', 'kaspa:qpumuen7l8wthtz45p3ftn58pvrs9xlumvkuu2xet8egzkcklqtes4ypce9sf',
+                            'KASPA P2PK', '']
+    assert fields[-1].startswith('signed=')
+    wire = bytes.fromhex(fields[-1][7:])
+    witness = Transaction.FromString(wire).inputs[0].signatureScript
+    assert len(witness) == 66 and witness[0] == 65 and witness[-1] == 1
+    expected = Transaction()
+    expected.subnetworkId.bytes = bytes(20)
+    item = expected.inputs.add(compute_commit=1, signatureScript=witness)
+    item.previousOutpoint.transactionId.bytes = previous
+    item.previousOutpoint.index = 7
+    expected.outputs.add(value=120000000).scriptPublicKey.script = p2sh
+    expected.outputs.add(value=79990000).scriptPublicKey.script = p2pk
+    expected.storage_mass = masses(expected, [amount])[2]
+    assert expected.SerializeToString(deterministic=True) == wire
+    assert verify_schnorr(public, sighash(expected, 0, 1, amount, owner), witness[1:65])
+    expected.outputs[0].scriptPublicKey.script = p2sh[:2] + bytes(32) + p2sh[-1:]
+    assert not verify_schnorr(public, sighash(expected, 0, 1, amount, owner), witness[1:65])
+
+
 def run(probe):
     lines = subprocess.check_output([str(probe), "signing-audit", "kaspa-reference"], text=True).splitlines()
     seen = 0
@@ -212,7 +258,8 @@ def run(probe):
     assert not verify_schnorr(public, bytes([digest[0] ^ 1]) + digest[1:], signature)
     expected = bytes.fromhex((FIXTURES / "selftest-wire.hex").read_text().strip())
     assert expected == selftest_wire()
-    print("kaspa-reference=pass cases=4 sighashes=72 real-schnorr=pass schema=5417ed03")
+    mixed_payment(probe)
+    print("kaspa-reference=pass cases=4 sighashes=72 real-schnorr=pass mixed-p2sh-p2pk=pass schema=5417ed03")
 
 
 if __name__ == "__main__":

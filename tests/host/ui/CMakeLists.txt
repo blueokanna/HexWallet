@@ -7,13 +7,21 @@ set(CONFIG_LV_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(CONFIG_LV_BUILD_DEMOS OFF CACHE BOOL "" FORCE)
 set(CONFIG_LV_USE_THORVG_INTERNAL OFF CACHE BOOL "" FORCE)
 add_subdirectory("${LVGL_SOURCE_DIR}" lvgl)
+if(NOT EXISTS "${WALLET_ROOT}/build/chain-mbedtls/CMakeLists.txt")
+  message(FATAL_ERROR "Clone Mbed TLS 3.6.5 with submodules into build/chain-mbedtls for review seals")
+endif()
+set(ENABLE_TESTING OFF CACHE BOOL "" FORCE)
+set(ENABLE_PROGRAMS OFF CACHE BOOL "" FORCE)
+set(MBEDTLS_FATAL_WARNINGS OFF CACHE BOOL "" FORCE)
+add_subdirectory("${WALLET_ROOT}/build/chain-mbedtls" mbedtls EXCLUDE_FROM_ALL)
 # clang-cl needs its sanitizer import libraries in addition to the MSVC SDK.
 if(WIN32 AND CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_CXX_FLAGS MATCHES "fsanitize")
   execute_process(COMMAND "${CMAKE_CXX_COMPILER}" --print-resource-dir
     OUTPUT_VARIABLE CLANG_RESOURCE_DIR OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
   link_directories("${CLANG_RESOURCE_DIR}/lib/x86_64-unknown-windows-msvc")
 endif()
-add_executable(ui_test ui_test.cpp "${WALLET_ROOT}/Mascot.cpp" "${WALLET_ROOT}/EinkFrame.cpp"
+add_executable(ui_test ui_test.cpp "${WALLET_ROOT}/TrustAnchor.cpp"
+  "${WALLET_ROOT}/Mascot.cpp" "${WALLET_ROOT}/EinkFrame.cpp"
   "${WALLET_ROOT}/CameraDecode.cpp" "${WALLET_ROOT}/src/quirc/identify.c" "${WALLET_ROOT}/src/quirc/quirc.c"
   "${WALLET_ROOT}/src/quirc/decode.c" "${WALLET_ROOT}/src/quirc/version_db.c"
   "${WALLET_ROOT}/WalletBackupJob.cpp" "${WALLET_ROOT}/WalletWorker.cpp"
@@ -23,7 +31,7 @@ target_compile_features(ui_test PRIVATE cxx_std_20)
 target_compile_definitions(ui_test PRIVATE HEXWALLET_ENABLE_LVGL=1 HEXWALLET_BOARD=0)
 target_include_directories(ui_test BEFORE PRIVATE "${LVGL_SOURCE_DIR}/src")
 target_include_directories(ui_test PRIVATE "${WALLET_ROOT}" "${CMAKE_CURRENT_SOURCE_DIR}/../mock")
-target_link_libraries(ui_test PRIVATE lvgl::lvgl)
+target_link_libraries(ui_test PRIVATE lvgl::lvgl mbedcrypto)
 if(MSVC)
   target_compile_options(ui_test PRIVATE /utf-8 /W3)
 endif()

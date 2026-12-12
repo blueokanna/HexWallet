@@ -2,6 +2,8 @@
 
 [English](UI-Audit-2026-11-24) · [逐格图库](UI-Gallery) · [板卡与显示](Boards-and-Display-zh)
 
+> **2026-11-24 历史记录。** 下文的测试项数、产物哈希与模拟审阅摘要均对应当日版本。链接指向的图库已重新生成。[当前测试](Testing-zh) 使用固件 `TrustAnchor.cpp` 和 Mbed TLS 计算审阅摘要，并覆盖更新后的翻页与批准流程。
+
 7 号板的 296 × 128 横屏图库包含 **66 个状态、132 张主机渲染图**。LVGL 9.5.0 运行固件 `WalletUi.cpp`，再由 `eink_pack_landscape()` 转换为控制器帧。创建与恢复画面使用公开样例和模拟托管。生产会话仍返回 `CustodyUnavailable`。
 
 ## 画面与交互
@@ -56,7 +58,7 @@ UI 测试使用模拟的显示提交标志、随机源和 review seal；协议�
 | `HexWallet.ino.merged.bin` | 8,388,608 | `624f5a27c9cd144aa031172dc03cac2b2a38690cf6710435b65c49c5944d5998` |
 | `HexWallet.ino.bin` | 2,249,536 | `9bf81d695d1dc2c8fff16b99c6f7f1bcb826592cc5dc5b47bf023b37baba39d2` |
 | `HexWallet.ino.elf` | 22,189,732 | `6c100550cca3e9dcac25c4155e924f6a7a89ce5eb49767da555cd96e34106ae8` |
-| [图片摘要清单](ui-gallery/manifest.json) | 41,349 | `fad6a54c53170563f89bd1811687d675d6b93d918c3d39fbc1424efe85ba79a0` |
+| 2026-11-24 的 `ui-gallery/manifest.json` | 41,349 | `fad6a54c53170563f89bd1811687d675d6b93d918c3d39fbc1424efe85ba79a0` |
 
 这是本地未提交工作区的产物标识；尚未刷机或发布。旧 `P4-Review.png` 是此前十二幅画面的历史证据，当前 UI 以新图库为准。
 

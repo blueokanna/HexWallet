@@ -62,6 +62,7 @@ namespace hexwallet
       uint64_t endpoint_index = 0;
       uint64_t change = 0;
       char recipient_address[kBeamRegularAddressSize]{};
+      uint8_t display_digest[kReviewSealSize]{};
       uint32_t approval = 0, expires_at = 0;
     };
     std::unique_ptr<BeamExchange> beam_exchange;
@@ -181,6 +182,11 @@ namespace hexwallet
       beam_exchange->expires_at = millis() + kExchangeTimeout;
       wallet_ui_show_transaction(review);
       secure_zero(approval, sizeof(approval));
+      if (!wallet_ui_review_digest(session.display_digest))
+      {
+        beam_drop("ERR transaction-review-incomplete");
+        return;
+      }
       Serial.println("OK review-on-device");
     }
 
@@ -292,7 +298,7 @@ namespace hexwallet
       uint64_t supplied;
       if (s.phase == BeamPhase::Offer || strlen(args) != 6 ||
           !beam_number(args, 999999, supplied, '\0') || supplied != s.approval ||
-          !wallet_ui_review_authorize())
+          !wallet_ui_review_authorize(s.display_digest))
       {
         beam_drop("ERR invalid-beam-approval");
         return;

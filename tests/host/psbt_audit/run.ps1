@@ -11,7 +11,7 @@ try {
   # Concurrent implementation work must invalidate an audit, not silently change it.
   $sources = @(Get-ChildItem -LiteralPath $root -File | Where-Object { $_.Extension -in '.cpp','.h' })
   $sources += @(Get-ChildItem -LiteralPath (Join-Path $root 'src'),(Join-Path $root 'tests/host') -Recurse -File |
-    Where-Object { $_.Extension -in '.cpp','.h','.c','.ps1' -or $_.Name -eq 'CMakeLists.txt' })
+    Where-Object { $_.Extension -in '.cpp','.h','.c','.ps1','.cmake' -or $_.Name -eq 'CMakeLists.txt' })
   $before = @($sources | Get-FileHash -Algorithm SHA256 | Select-Object Path,Hash)
   $before | ConvertTo-Json | Set-Content (Join-Path $out 'source-hashes.json')
   cmake -S tests/host/psbt_audit -B $out -A x64

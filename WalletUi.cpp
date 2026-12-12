@@ -50,6 +50,7 @@ unsigned long last_service_ms = 0;
 WalletUiDecisionCallback decision_callback = nullptr;
 bool decision_pending = false;
 bool decision_value = false;
+lv_indev_t *approval_input = nullptr;
 bool reading_page = false;
 bool pairing_page = false;
 
@@ -74,16 +75,32 @@ bool landscape_panel() {
 }
 
 void approve_event(lv_event_t *event) {
-  if (decision_callback != nullptr && !decision_pending &&
-      (review_seal_valid || pairing_page) && board_display_review_ready()) {
-    if (lv_event_get_code(event) == LV_EVENT_LONG_PRESSED) {
-      if (auto indev = lv_indev_active())
-        lv_indev_wait_release(indev);
-    }
-    mascot_note_approval(millis());
-    decision_value = true;
-    decision_pending = true;
+  auto *input = lv_event_get_indev(event);
+  switch (lv_event_get_code(event)) {
+  case LV_EVENT_PRESSED:
+    approval_input = board_display_review_ready() ? input : nullptr;
+    return;
+  case LV_EVENT_PRESS_LOST:
+  case LV_EVENT_RELEASED:
+    if (input == approval_input)
+      approval_input = nullptr;
+    return;
+  case LV_EVENT_DEFOCUSED:
+    approval_input = nullptr;
+    return;
+  case LV_EVENT_LONG_PRESSED:
+    break;
+  default:
+    return;
   }
+  if (!input || input != approval_input || !decision_callback || decision_pending ||
+      !(review_seal_valid || pairing_page) || !board_display_review_ready())
+    return;
+  approval_input = nullptr;
+  lv_indev_wait_release(input);
+  mascot_note_approval(millis());
+  decision_value = true;
+  decision_pending = true;
 }
 
 void reject_event(lv_event_t *) {
@@ -264,6 +281,73 @@ lv_key_t review_key_remap(lv_indev_t *indev, lv_key_t key) {
   return key;
 }
 
+// Find the nearest line start at or after (forward) or before (backward) y.
+// Amounts, addresses and details use different fonts on the 128-pixel panel.
+int32_t review_row(int32_t y, bool forward) {
+  int32_t previous = 0;
+  const auto count = lv_obj_get_child_count(screen_content);
+  for (uint32_t i = 0; i < count; ++i) {
+    auto child = lv_obj_get_child(screen_content, i);
+    const int32_t height = lv_obj_get_height(child);
+    if (height <= 1)
+      continue;
+    const int32_t start = lv_obj_get_y(child);
+    if (start >= y)
+      return forward || start == y ? start : previous;
+    int32_t step = height;
+    if (lv_obj_check_type(child, &lv_label_class)) {
+      step = std::max<int32_t>(1, lv_obj_get_style_text_font(child, LV_PART_MAIN)->line_height +
+                                   lv_obj_get_style_text_line_space(child, LV_PART_MAIN));
+    }
+    previous = start + std::min(y - start, height - 1) / step * step;
+    if (previous == y)
+      return y;
+    if (previous + step < start + height)
+      return forward ? previous + step : previous;
+  }
+  return previous;
+}
+
+void align_review_end() {
+  if (!landscape_panel())
+    return;
+  lv_obj_update_layout(screen_content);
+  const int32_t end = lv_obj_get_scroll_bottom(screen_content);
+  if (end > 0) {
+    const int32_t gap = review_row(end, true) - end;
+    if (gap > 0)
+      lv_obj_set_style_margin_bottom(lv_obj_get_child(screen_content, -1), gap, 0);
+  }
+}
+
+void review_arrow_event(lv_event_t *event) {
+  if (!landscape_panel() || (!review_seal_valid && !pairing_page))
+    return;
+  const auto key = lv_event_get_key(event);
+  if (key != LV_KEY_UP && key != LV_KEY_DOWN)
+    return;
+  lv_event_stop_processing(event);
+  if (!board_display_review_ready())
+    return;
+  lv_obj_update_layout(screen_content);
+  const int32_t top = lv_obj_get_scroll_y(screen_content);
+  const bool forward = key == LV_KEY_DOWN;
+  if (forward ? lv_obj_get_scroll_bottom(screen_content) > 0 : top > 0)
+    lv_obj_scroll_to_y(screen_content, review_row(top + (forward ? 1 : -1), forward), LV_ANIM_OFF);
+}
+
+void review_focus_event(lv_event_t *event) {
+  if (!landscape_panel() || (!review_seal_valid && !pairing_page) || !decision_callback)
+    return;
+  auto target = lv_event_get_target_obj(event);
+  if (target == screen_content)
+    wallet_ui_set_status(tr("OK next page or actions   Back reject", "确定翻页或选择  返回拒绝"));
+  else if (lv_obj_get_index(target) == 0)
+    wallet_ui_set_status(tr("OK reject   Prev / Next select", "确定拒绝  上一个 / 下一个选择"));
+  else
+    wallet_ui_set_status(tr("Hold OK 750 ms   Back reject", "长按确定 750 ms  返回拒绝"));
+}
+
 void review_body_event(lv_event_t *event) {
   if ((current_page == Page::WordsBackup ||
        (current_page == Page::KeyResult && setup_key.result.encrypted[0])) &&
@@ -277,10 +361,28 @@ void review_body_event(lv_event_t *event) {
   if (lv_event_get_code(event) == LV_EVENT_CANCEL) {
     reject_event(event);
   } else if (lv_event_get_code(event) == LV_EVENT_CLICKED) {
-    // ENTER leaves the scrollable text and selects REJECT first. A separate
-    // press is required for either decision; NEXT/PREV then select actions.
+    auto indev = lv_event_get_indev(event);
+    if ((indev && lv_indev_get_type(indev) == LV_INDEV_TYPE_POINTER) ||
+        !board_display_review_ready())
+      return;
+    lv_obj_update_layout(screen_content);
+    const int32_t remaining = lv_obj_get_scroll_bottom(screen_content);
+    if (remaining > 0) {
+      // Retain one line of context across pages, including multi-line fields.
+      const int32_t step = std::max<int32_t>(
+          1, lv_obj_get_content_height(screen_content) - ui_font()->line_height);
+      const int32_t top = lv_obj_get_scroll_y(screen_content);
+      int32_t target = top + std::min(step, remaining);
+      if (landscape_panel() && remaining > step) {
+        const int32_t row = review_row(target, false);
+        if (row > top)
+          target = row;
+      }
+      lv_obj_scroll_to_y(screen_content, target, LV_ANIM_OFF);
+      return;
+    }
     lv_group_t *group = lv_obj_get_group(screen_content);
-    if (group != nullptr)
+    if (decision_callback && group)
       lv_group_focus_next(group);
   }
 }
@@ -315,6 +417,7 @@ void clear_content() {
   forget_companion();
   review_seal_valid = false;
   decision_pending = false;
+  approval_input = nullptr;
   reader_target = nullptr;
   // The label preview references editor-owned memory; erase it before the
   // objects disappear. Keys/candidates contain only public dictionary text.
@@ -395,25 +498,62 @@ struct RenderedReviewLines {
             renderable_text(text[count - 1],
                             lv_obj_get_style_text_font(label, LV_PART_MAIN));
   }
+  bool seal() const {
+    uint8_t nonce[kReviewSealNonceSize] = {};
+    return valid && count && random_fill_checked(nonce, sizeof(nonce)) &&
+           review_seal_build(&review_seal, nonce, text, count, millis(), kReviewSealWindowMs);
+  }
 };
 
-void finish_review_seal(const RenderedReviewLines &lines) {
-  uint8_t nonce[kReviewSealNonceSize] = {};
-  review_seal_valid =
-      random_fill_checked(nonce, sizeof(nonce)) && lines.valid &&
-      lines.count != 0 &&
-      review_seal_build(&review_seal, nonce, lines.text, lines.count, millis(),
-                        kReviewSealWindowMs);
-  if (!review_seal_valid || screen_content == nullptr)
-    return;
+void review_code_text(char (&text)[24]) {
   char code[9] = {};
   review_seal_code(review_seal, code);
-  char text[24] = {};
   snprintf(text, sizeof(text), tr("SEAL %s", "校验码 %s"), code);
+}
+
+void finish_review_seal(const RenderedReviewLines &lines) {
+  review_seal_valid = lines.seal();
+  if (!review_seal_valid || screen_content == nullptr)
+    return;
+  char text[24];
+  review_code_text(text);
   lv_obj_t *seal = lv_label_create(screen_content);
   lv_label_set_text(seal, text);
   lv_obj_set_style_text_color(seal, theme_accent(), 0);
   lv_obj_set_style_text_letter_space(seal, sc(2), 0);
+}
+
+// Read the current tree in display order, including scrolled-off fields. LVGL
+// owns the strings and can replace them after the original seal was computed.
+bool authorize_current_page() {
+  if (!initialized || !screen_content || review_seal.consumed || !board_display_review_ready())
+    return false;
+  struct PageText {
+    RenderedReviewLines lines;
+    lv_obj_t *code = nullptr;
+  } page;
+  if (!pairing_page) {
+    // The last label is derived from the digest and cannot hash itself.
+    char expected[24];
+    review_code_text(expected);
+    page.code = lv_obj_get_child(screen_content, -1);
+    if (!page.code || !lv_obj_check_type(page.code, &lv_label_class) ||
+        !lv_label_get_text(page.code) || strcmp(lv_label_get_text(page.code), expected)) {
+      review_seal.consumed = true;
+      return false;
+    }
+  }
+  lv_obj_tree_walk(screen_content, [](lv_obj_t *obj, void *context) {
+    auto &current = *static_cast<PageText *>(context);
+    if (lv_obj_has_flag(obj, LV_OBJ_FLAG_HIDDEN))
+      current.lines.valid = false;
+    else if (obj != current.code && lv_obj_check_type(obj, &lv_label_class))
+      current.lines.add(obj);
+    return current.lines.valid ? LV_OBJ_TREE_WALK_NEXT : LV_OBJ_TREE_WALK_END;
+  }, &page);
+  review_seal_mark_displayed(&review_seal);
+  return review_seal_authorize(&review_seal, page.lines.text,
+                               page.lines.valid ? page.lines.count : 0, millis());
 }
 
 void nothing_companion(lv_obj_t *parent, const MascotSnapshot &snapshot);
@@ -440,6 +580,39 @@ void set_clean_container(lv_obj_t *object) {
   lv_obj_set_style_border_width(object, 0, 0);
   lv_obj_set_style_pad_all(object, 0, 0);
   lv_obj_set_style_radius(object, 0, 0);
+}
+
+void decision_buttons(const char *approve_caption, RenderedReviewLines &lines) {
+  const bool stacked = board_display_width() < 256;
+  const int height = std::max(sc(44), board_has_touch() ? 44 : int(ui_font()->line_height) + 6);
+  auto actions = lv_obj_create(screen_content);
+  set_clean_container(actions);
+  lv_obj_remove_flag(actions, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_set_size(actions, LV_PCT(100), LV_SIZE_CONTENT);
+  lv_obj_set_style_pad_gap(actions, 3, 0);
+  if (landscape_panel())
+    lv_obj_set_style_margin_top(actions, pairing_page ? 22 : 7, 0);
+  lv_obj_set_flex_flow(actions, stacked ? LV_FLEX_FLOW_COLUMN : LV_FLEX_FLOW_ROW);
+
+  auto button = [&](const char *caption) {
+    auto control = lv_button_create(actions);
+    focus_ink(control);
+    lv_obj_set_size(control, stacked ? LV_PCT(100) : 0, height);
+    if (!stacked)
+      lv_obj_set_flex_grow(control, 1);
+    auto label = lv_label_create(control);
+    lv_label_set_text(label, caption);
+    lv_obj_center(label);
+    lines.add(label);
+    lv_obj_add_event_cb(control, review_focus_event, LV_EVENT_FOCUSED, nullptr);
+    lv_obj_add_event_cb(control, reject_event, LV_EVENT_CANCEL, nullptr);
+    return control;
+  };
+  lv_obj_add_event_cb(button(tr("REJECT", "拒绝")), reject_event, LV_EVENT_CLICKED, nullptr);
+  auto approve = button(approve_caption);
+  for (auto event : {LV_EVENT_PRESSED, LV_EVENT_PRESS_LOST, LV_EVENT_RELEASED,
+                     LV_EVENT_DEFOCUSED, LV_EVENT_LONG_PRESSED})
+    lv_obj_add_event_cb(approve, approve_event, event, nullptr);
 }
 
 void landscape_scrollbar(lv_obj_t *object) {
@@ -485,6 +658,33 @@ void nothing_rule(lv_obj_t *parent) {
   lv_obj_set_size(rule, LV_PCT(100), 1);
   lv_obj_set_style_bg_opa(rule, LV_OPA_COVER, 0);
   lv_obj_set_style_bg_color(rule, theme_fg(), 0);
+}
+
+// Only short firmware-defined roles can share a row with the amount.
+bool fits_amount_row(const char *amount, const lv_font_t *font, const char *role) {
+  if (!landscape_panel() || !role || !*role || strchr(amount, '\n') || strchr(role, '\n'))
+    return false;
+  lv_point_t left{}, right{};
+  lv_text_get_size(&left, amount, font, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+  lv_text_get_size(&right, role, ui_font(), 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+  return left.x + right.x + 12 <= board_display_width() - 10;
+}
+
+// Present a 20-byte hex address in two equal rows without changing letter case.
+const char *review_address(const char *address, char (&grouped)[52]) {
+  if (!landscape_panel() || !address || strncmp(address, "0x", 2) != 0 ||
+      strlen(address) != 42 || strspn(address + 2, "0123456789abcdefABCDEF") != 40)
+    return address;
+  char *out = grouped;
+  *out++ = '0';
+  *out++ = 'x';
+  for (unsigned i = 0; i < 40; ++i) {
+    if (i && i % 4 == 0)
+      *out++ = i == 20 ? '\n' : ' ';
+    *out++ = address[i + 2];
+  }
+  *out = '\0';
+  return grouped;
 }
 
 lv_obj_t *nothing_micro_label(lv_obj_t *parent, const char *text, bool accent) {
@@ -831,11 +1031,12 @@ void focus_reader() {
   }
 }
 
-void page_text(const char *text) {
+lv_obj_t *page_text(const char *text) {
   auto label = lv_label_create(screen_content);
   lv_obj_set_width(label, LV_PCT(100));
   lv_label_set_long_mode(label, LV_LABEL_LONG_WRAP);
   lv_label_set_text(label, text);
+  return label;
 }
 
 void setup_page(Page page) {
@@ -1378,14 +1579,11 @@ void open_keyboard(const char *title, size_t limit, bool secret) {
   lv_obj_set_style_radius(input_matrix, 0, 0);
   lv_obj_set_style_bg_color(input_matrix, theme_bg(), LV_PART_ITEMS);
   lv_obj_set_style_text_color(input_matrix, theme_fg(), LV_PART_ITEMS);
-  lv_obj_set_style_bg_color(input_matrix, theme_fg(),
-                            LV_PART_ITEMS | LV_STATE_FOCUSED);
-  lv_obj_set_style_text_color(input_matrix, theme_bg(),
-                              LV_PART_ITEMS | LV_STATE_FOCUSED);
-  lv_obj_set_style_bg_color(input_matrix, theme_fg(),
-                            LV_PART_ITEMS | LV_STATE_PRESSED);
-  lv_obj_set_style_text_color(input_matrix, theme_bg(),
-                              LV_PART_ITEMS | LV_STATE_PRESSED);
+  for (auto state : {LV_STATE_FOCUSED, LV_STATE_PRESSED}) {
+    const auto selector = static_cast<lv_style_selector_t>(LV_PART_ITEMS) | state;
+    lv_obj_set_style_bg_color(input_matrix, theme_fg(), selector);
+    lv_obj_set_style_text_color(input_matrix, theme_bg(), selector);
+  }
   lv_obj_set_style_shadow_width(input_matrix, 0, LV_PART_ITEMS);
   keyboard_map("abcdefghijklmnopqrstuvwxyz");
   input_refresh();
@@ -2103,6 +2301,9 @@ bool wallet_ui_init() {
   set_clean_container(screen_content);
   if (landscape_panel())
     landscape_scrollbar(screen_content);
+  lv_obj_add_event_cb(screen_content, review_arrow_event,
+                      static_cast<lv_event_code_t>(LV_EVENT_KEY | LV_EVENT_PREPROCESS), nullptr);
+  lv_obj_add_event_cb(screen_content, review_focus_event, LV_EVENT_FOCUSED, nullptr);
   lv_obj_add_event_cb(screen_content, review_body_event, LV_EVENT_CLICKED,
                       nullptr);
   lv_obj_add_event_cb(screen_content, review_body_event, LV_EVENT_CANCEL,
@@ -2113,9 +2314,10 @@ bool wallet_ui_init() {
        indev = lv_indev_get_next(indev)) {
     if (lv_indev_get_type(indev) == LV_INDEV_TYPE_KEYPAD) {
       lv_indev_set_key_remap_cb(indev, review_key_remap);
-      if (landscape_panel())
-        lv_indev_set_long_press_time(indev, 750);
     }
+    if (lv_indev_get_type(indev) == LV_INDEV_TYPE_KEYPAD ||
+        lv_indev_get_type(indev) == LV_INDEV_TYPE_POINTER)
+      lv_indev_set_long_press_time(indev, 750);
   }
 
   status_label = lv_label_create(screen);
@@ -2171,6 +2373,7 @@ void wallet_ui_show_port_error() {
   forget_companion();
   review_seal_valid = false;
   decision_pending = false;
+  approval_input = nullptr;
   decision_callback = nullptr;
   initialized = false;
   volatile char *code = otp_text;
@@ -2199,7 +2402,8 @@ void wallet_ui_show_port_error() {
 void wallet_ui_set_authenticated(bool authenticated) {
 #if HEXWALLET_ENABLE_LVGL
   session_authenticated = authenticated;
-  if (!authenticated && initialized && current_page >= Page::WordsCount)
+  if (!authenticated && initialized && (current_page >= Page::WordsCount ||
+      review_seal_valid || pairing_page || decision_pending || otp_visible))
     open_page(Page::Home);
   if (!initialized || state_label == nullptr)
     return;
@@ -2274,6 +2478,7 @@ void wallet_ui_set_decision_callback(WalletUiDecisionCallback callback) {
 #if HEXWALLET_ENABLE_LVGL
   decision_callback = callback;
   decision_pending = false;
+  approval_input = nullptr;
 #else
   (void)callback;
 #endif
@@ -2477,7 +2682,9 @@ void wallet_ui_show_transaction(const WalletUiTransactionReview &review) {
 #if HEXWALLET_ENABLE_LVGL
   decision_pending = false;
   if (!initialized || screen_content == nullptr ||
+      !review.network || !*review.network || review.output_count == 0 ||
       review.output_count > kWalletUiMaxTransactionOutputs ||
+      (review.fee_text ? !*review.fee_text : !review.use_satoshi_units) ||
       (review.approval_code == nullptr && !review.show_decision_buttons)) {
     decision_callback = nullptr;
     if (initialized && screen_content)
@@ -2487,14 +2694,16 @@ void wallet_ui_show_transaction(const WalletUiTransactionReview &review) {
   }
   if (!review.show_decision_buttons)
     decision_callback = nullptr;
-  decision_pending = false;
   board_display_prepare_review();
   clear_content();
   lv_obj_set_flex_flow(screen_content, LV_FLEX_FLOW_COLUMN);
-  lv_obj_set_style_pad_row(screen_content, landscape_panel() ? 2 : 6, 0);
+  lv_obj_set_style_pad_row(screen_content, landscape_panel() ? 1 : 6, 0);
   lv_obj_set_scrollbar_mode(screen_content, LV_SCROLLBAR_MODE_AUTO);
 
-  if (!landscape_panel())
+  if (landscape_panel()) {
+    lv_obj_add_flag(screen_header, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_style_pad_ver(lv_screen_active(), 2, 0);
+  } else
     nothing_dot_band(screen_content, 6);
   lv_obj_t *title_row = lv_obj_create(screen_content);
   set_clean_container(title_row);
@@ -2505,7 +2714,7 @@ void wallet_ui_show_transaction(const WalletUiTransactionReview &review) {
                         LV_FLEX_ALIGN_CENTER);
   lv_obj_set_style_pad_column(title_row, sc(8), 0);
   if (!landscape_panel())
-    coin_icon_view(title_row, review.network == nullptr ? "" : review.network);
+    coin_icon_view(title_row, review.network);
   RenderedReviewLines lines;
   lv_obj_t *title = lv_label_create(title_row);
   lv_obj_set_flex_grow(title, 1);
@@ -2513,7 +2722,7 @@ void wallet_ui_show_transaction(const WalletUiTransactionReview &review) {
   char line[192];
   int formatted =
       snprintf(line, sizeof(line), tr("%s TRANSACTION", "%s 交易审阅"),
-               review.network == nullptr ? "" : review.network);
+               review.network);
   lines.valid = formatted >= 0 && static_cast<size_t>(formatted) < sizeof(line);
   lv_label_set_text(title, line);
   lines.add(title);
@@ -2523,40 +2732,66 @@ void wallet_ui_show_transaction(const WalletUiTransactionReview &review) {
 
   for (size_t index = 0; index < review.output_count; ++index) {
     const WalletUiTransactionOutput &output = review.outputs[index];
+    if (output.amount_text ? !*output.amount_text : !review.use_satoshi_units) {
+      wallet_ui_show_refusal(tr("Invalid transaction review.", "交易审阅数据无效。"));
+      return;
+    }
+    char position[12] = {};
+    if (review.output_count > 1) {
+      if (index != 0)
+        nothing_rule(screen_content);
+      snprintf(position, sizeof(position), "%u/%u  ", static_cast<unsigned>(index + 1),
+               static_cast<unsigned>(review.output_count));
+    }
     if (output.amount_text != nullptr) {
-      formatted =
-          snprintf(line, sizeof(line), "%u  %s",
-                   static_cast<unsigned>(index + 1), output.amount_text);
+      formatted = snprintf(line, sizeof(line), "%s%s", position, output.amount_text);
     } else {
-      formatted = snprintf(line, sizeof(line), "%u  %llu sat",
-                           static_cast<unsigned>(index + 1),
+      formatted = snprintf(line, sizeof(line), "%s%llu sat", position,
                            static_cast<unsigned long long>(output.value));
     }
     lines.valid = lines.valid && formatted >= 0 &&
                   static_cast<size_t>(formatted) < sizeof(line);
-    lv_obj_t *label = lv_label_create(screen_content);
+    const auto font = renderable_text(line, &lv_font_montserrat_16) ? &lv_font_montserrat_16 : ui_font();
+    const char *role = output.ownership_is_label ? localize(output.ownership) : output.ownership;
+    const bool inline_role = output.ownership_is_label && fits_amount_row(line, font, role);
+    auto row = screen_content;
+    if (inline_role) {
+      row = lv_obj_create(screen_content);
+      set_clean_container(row);
+      lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+      lv_obj_set_size(row, LV_PCT(100), LV_SIZE_CONTENT);
+      lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+      lv_obj_set_style_pad_column(row, 6, 0);
+      lv_obj_set_flex_align(row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    }
+    lv_obj_t *label = lv_label_create(row);
     lv_label_set_long_mode(label, LV_LABEL_LONG_WRAP);
-    lv_obj_set_width(label, LV_PCT(100));
+    if (!inline_role)
+      lv_obj_set_width(label, LV_PCT(100));
+    lv_obj_set_style_text_font(label, font, 0);
     lv_label_set_text(label, line);
     lines.add(label);
-    const char *fields[] = {output.address, output.ownership_is_label
-                                                ? localize(output.ownership)
-                                                : output.ownership};
+    if (inline_role) {
+      auto badge = lv_label_create(row);
+      lv_label_set_text(badge, role);
+      lv_obj_set_style_pad_hor(badge, 3, 0);
+      lv_obj_set_style_bg_opa(badge, LV_OPA_COVER, 0);
+      lv_obj_set_style_bg_color(badge, theme_fg(), 0);
+      lv_obj_set_style_text_color(badge, theme_bg(), 0);
+      lines.add(badge);
+    }
+    char grouped[52];
+    const char *fields[] = {review_address(output.address, grouped), inline_role ? nullptr : role, output.details};
     for (const char *text : fields) {
       if (text == nullptr)
         continue;
       lv_obj_t *field = lv_label_create(screen_content);
+      if (text == grouped)
+        lv_obj_set_style_text_font(field, &lv_font_montserrat_12, 0);
       lv_label_set_long_mode(field, LV_LABEL_LONG_WRAP);
       lv_obj_set_width(field, LV_PCT(100));
       lv_label_set_text(field, text);
       lines.add(field);
-    }
-    if (output.details != nullptr) {
-      lv_obj_t *details = lv_label_create(screen_content);
-      lv_label_set_long_mode(details, LV_LABEL_LONG_WRAP);
-      lv_obj_set_width(details, LV_PCT(100));
-      lv_label_set_text(details, output.details);
-      lines.add(details);
     }
   }
   if (review.fee_text != nullptr) {
@@ -2582,8 +2817,8 @@ void wallet_ui_show_transaction(const WalletUiTransactionReview &review) {
   lv_obj_set_style_text_color(fee, theme_warn(), 0);
 
   if (review.total_text != nullptr) {
-    formatted = snprintf(line, sizeof(line), tr("TOTAL  %s", "合计 %s"),
-                         review.total_text);
+    const char *caption = review.total_label ? localize(review.total_label) : tr("TOTAL", "合计");
+    formatted = snprintf(line, sizeof(line), "%s  %s", caption, review.total_text);
     lines.valid = lines.valid && formatted >= 0 &&
                   static_cast<size_t>(formatted) < sizeof(line);
     lv_obj_t *total = lv_label_create(screen_content);
@@ -2591,6 +2826,15 @@ void wallet_ui_show_transaction(const WalletUiTransactionReview &review) {
     lv_obj_set_width(total, LV_PCT(100));
     lv_label_set_text(total, line);
     lines.add(total);
+  }
+  if (review.details) {
+    auto details = lv_label_create(screen_content);
+    lv_label_set_long_mode(details, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(details, LV_PCT(100));
+    if (landscape_panel())
+      lv_obj_set_style_margin_top(details, 7, 0);
+    lv_label_set_text(details, review.details);
+    lines.add(details);
   }
   if (review.note != nullptr) {
     lv_obj_t *note = lv_label_create(screen_content);
@@ -2612,62 +2856,21 @@ void wallet_ui_show_transaction(const WalletUiTransactionReview &review) {
     lines.add(confirmation);
     lv_obj_set_style_text_color(confirmation, theme_fg(), 0);
   }
-  if (review.show_decision_buttons) {
-    // A keypad must be able to scroll every line, including labels taller
-    // than the viewport, before moving to the decision buttons.
-    if (lv_group_t *group = lv_group_get_default()) {
-      lv_group_add_obj(group, screen_content);
-      lv_group_focus_obj(screen_content);
-      lv_obj_add_flag(screen_content, LV_OBJ_FLAG_SCROLL_WITH_ARROW);
-    }
-    lv_obj_t *actions = lv_obj_create(screen_content);
-    lv_obj_set_width(actions, LV_PCT(100));
-    lv_obj_set_height(actions, sc(52));
-    set_clean_container(actions);
-    lv_obj_set_flex_flow(actions, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(actions, LV_FLEX_ALIGN_SPACE_EVENLY,
-                          LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_column(actions, sc(8), 0);
-
-    lv_obj_t *reject = lv_button_create(actions);
-    focus_ink(reject);
-    lv_obj_set_height(reject, sc(44));
-    lv_obj_set_flex_grow(reject, 1);
-    lv_obj_add_event_cb(reject, reject_event, LV_EVENT_CLICKED, nullptr);
-    lv_obj_add_event_cb(reject, reject_event, LV_EVENT_CANCEL, nullptr);
-    lv_obj_t *reject_label = lv_label_create(reject);
-    lv_obj_set_style_text_font(reject_label, ui_font(), 0);
-    lv_label_set_text(reject_label, tr("REJECT", "拒绝"));
-    lines.add(reject_label);
-    lv_obj_center(reject_label);
-
-    lv_obj_t *approve = lv_button_create(actions);
-    focus_ink(approve);
-    lv_obj_set_height(approve, sc(44));
-    lv_obj_set_flex_grow(approve, 1);
-    lv_obj_add_event_cb(
-        approve, approve_event,
-        landscape_panel() ? LV_EVENT_LONG_PRESSED : LV_EVENT_CLICKED, nullptr);
-    lv_obj_add_event_cb(approve, reject_event, LV_EVENT_CANCEL, nullptr);
-    lv_obj_t *approve_label = lv_label_create(approve);
-    lv_obj_set_style_text_font(approve_label, ui_font(), 0);
-    lv_label_set_text(approve_label, landscape_panel()
-                                         ? tr("HOLD TO APPROVE", "长按批准")
-                                         : tr("APPROVE", "批准"));
-    lines.add(approve_label);
-    lv_obj_center(approve_label);
-  }
   focus_reader();
+  if (review.show_decision_buttons)
+    decision_buttons(tr("HOLD TO APPROVE", "长按批准"), lines);
   finish_review_seal(lines);
-  if (!review_seal_valid)
-    decision_callback = nullptr;
-  wallet_ui_set_status(
-      !review_seal_valid
-          ? tr("REVIEW ERROR - cannot authorize", "审阅错误，无法批准")
-      : review.show_decision_buttons
-          ? tr("Prev / Next scroll   OK actions   Back reject",
-               "上 / 下滚动  确定选择  返回拒绝")
-          : tr("Prev / Next scroll   Back to close", "上 / 下滚动  返回关闭"));
+  if (!review_seal_valid) {
+    wallet_ui_show_refusal(tr("Unable to verify the displayed transaction.", "无法验证屏幕上的交易内容。"));
+    return;
+  }
+  if (review.show_decision_buttons && board_has_touch())
+    wallet_ui_set_status(tr("Scroll to review, then hold to approve", "滑动核对，长按批准"));
+  else if (review.show_decision_buttons)
+    wallet_ui_set_status(tr("OK next page or actions   Back reject", "确定翻页或选择  返回拒绝"));
+  else
+    wallet_ui_set_status(tr("Prev / Next scroll   Back to close", "上 / 下滚动  返回关闭"));
+  align_review_end();
 #else
   (void)review;
 #endif
@@ -2685,6 +2888,8 @@ void wallet_ui_show_refusal(const char *reason) {
   page_text(tr("Request rejected", "请求已拒绝"));
   nothing_rule(screen_content);
   page_text(localize(reason));
+  if (board_has_touch())
+    menu_item(screen_content, tr("Back", "返回"), Page::Home);
   focus_reader();
   wallet_ui_set_status(tr("No signature   Back to home", "未签名  返回主页"));
 #else
@@ -2697,8 +2902,10 @@ void wallet_ui_show_pairing(uint32_t code, const char *fingerprint) {
 #if HEXWALLET_ENABLE_LVGL
   if (!initialized || screen_content == nullptr)
     return;
-  if (code > 999999 || !fingerprint || !*fingerprint ||
-      !renderable_text(fingerprint, ui_font())) {
+  // WalletLink encodes the entire 32-byte phone key as hex. A shortened or
+  // malformed key must never reach the confirmation controls.
+  if (code > 999999 || !fingerprint || strlen(fingerprint) != 64 ||
+      strspn(fingerprint, "0123456789abcdefABCDEF") != 64) {
     wallet_ui_show_refusal(
         tr("Invalid phone pairing data.", "手机配对数据无效。"));
     return;
@@ -2707,66 +2914,44 @@ void wallet_ui_show_pairing(uint32_t code, const char *fingerprint) {
   board_display_prepare_review();
   clear_content();
   lv_obj_set_flex_flow(screen_content, LV_FLEX_FLOW_COLUMN);
-  lv_obj_set_style_pad_row(screen_content, sc(10), 0);
+  lv_obj_set_style_pad_row(screen_content, landscape_panel() ? 2 : sc(10), 0);
+  if (landscape_panel())
+    lv_obj_add_flag(screen_header, LV_OBJ_FLAG_HIDDEN);
 
-  lv_obj_t *title = lv_label_create(screen_content);
-  lv_label_set_text(title, tr("PAIR PHONE", "配对手机"));
-  lv_obj_set_style_text_color(title, theme_accent(), 0);
-
-  char line[128];
-  snprintf(line, sizeof(line), tr("CODE  %06lu", "配对码 %06lu"),
-           static_cast<unsigned long>(code % 1000000UL));
-  lv_obj_t *code_label = lv_label_create(screen_content);
-  lv_label_set_text(code_label, line);
-  lv_obj_set_style_text_color(code_label, theme_fg(), 0);
-
-  page_text(tr("Phone fingerprint", "手机指纹"));
+  RenderedReviewLines lines;
+  char line[80];
+  snprintf(line, sizeof(line), tr("PAIR PHONE    %06lu", "手机配对码    %06lu"),
+           static_cast<unsigned long>(code));
+  lines.add(nothing_micro_label(screen_content, line, true));
+  nothing_rule(screen_content);
+  lines.add(page_text(tr("Phone fingerprint", "手机指纹")));
   lv_obj_t *fingerprint_label = lv_label_create(screen_content);
+  if (landscape_panel())
+    lv_obj_set_style_text_font(fingerprint_label, &lv_font_montserrat_12, 0);
   lv_label_set_long_mode(fingerprint_label, LV_LABEL_LONG_WRAP);
   lv_obj_set_width(fingerprint_label, LV_PCT(100));
-  lv_label_set_text(fingerprint_label,
-                    fingerprint == nullptr ? "?" : fingerprint);
-  page_text(tr("Compare the code and complete fingerprint with your phone.",
-               "请与手机核对配对码和完整指纹。"));
+  snprintf(line, sizeof(line), "%.8s %.8s %.8s %.8s\n%.8s %.8s %.8s %.8s",
+           fingerprint, fingerprint + 8, fingerprint + 16, fingerprint + 24,
+           fingerprint + 32, fingerprint + 40, fingerprint + 48, fingerprint + 56);
+  lv_label_set_text(fingerprint_label, line);
+  lines.add(fingerprint_label);
+  // Keep both values in view when the title scrolls off the panel.
+  snprintf(line, sizeof(line), tr("Match %06lu and the full fingerprint.", "请核对配对码 %06lu 和完整指纹。"),
+           static_cast<unsigned long>(code));
+  lines.add(page_text(line));
 
-  lv_obj_t *actions = lv_obj_create(screen_content);
-  lv_obj_set_width(actions, LV_PCT(100));
-  lv_obj_set_height(actions, sc(52));
-  set_clean_container(actions);
-  lv_obj_set_flex_flow(actions, LV_FLEX_FLOW_ROW);
-  lv_obj_set_flex_align(actions, LV_FLEX_ALIGN_SPACE_EVENLY,
-                        LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-  lv_obj_set_style_pad_column(actions, sc(8), 0);
-
-  lv_obj_t *reject = lv_button_create(actions);
-  focus_ink(reject);
-  lv_obj_set_height(reject, sc(44));
-  lv_obj_set_flex_grow(reject, 1);
-  lv_obj_add_event_cb(reject, reject_event, LV_EVENT_CLICKED, nullptr);
-  lv_obj_add_event_cb(reject, reject_event, LV_EVENT_CANCEL, nullptr);
-  lv_obj_t *reject_label = lv_label_create(reject);
-  lv_obj_set_style_text_font(reject_label, ui_font(), 0);
-  lv_label_set_text(reject_label, tr("REJECT", "拒绝"));
-  lv_obj_center(reject_label);
-
-  lv_obj_t *approve = lv_button_create(actions);
-  focus_ink(approve);
-  lv_obj_set_height(approve, sc(44));
-  lv_obj_set_flex_grow(approve, 1);
-  lv_obj_add_event_cb(
-      approve, approve_event,
-      landscape_panel() ? LV_EVENT_LONG_PRESSED : LV_EVENT_CLICKED, nullptr);
-  lv_obj_add_event_cb(approve, reject_event, LV_EVENT_CANCEL, nullptr);
-  lv_obj_t *approve_label = lv_label_create(approve);
-  lv_obj_set_style_text_font(approve_label, ui_font(), 0);
-  lv_label_set_text(approve_label, landscape_panel()
-                                       ? tr("HOLD TO PAIR", "长按配对")
-                                       : tr("APPROVE", "批准"));
-  lv_obj_center(approve_label);
   pairing_page = true;
   focus_reader();
-  wallet_ui_set_status(tr("Verify phone   OK actions   Back reject",
-                          "核对手机  确定选择  返回拒绝"));
+  decision_buttons(tr("HOLD TO PAIR", "长按配对"), lines);
+  // Pairing owns this page's seal. Keep the transaction digest API disabled.
+  if (!lines.seal()) {
+    wallet_ui_show_refusal(tr("Invalid phone pairing data.", "手机配对数据无效。"));
+    return;
+  }
+  wallet_ui_set_status(board_has_touch()
+      ? tr("Verify the fingerprint, then hold to pair", "核对指纹，长按配对")
+      : tr("OK next page or actions   Back reject", "确定翻页或选择  返回拒绝"));
+  align_review_end();
 #else
   (void)code;
   (void)fingerprint;
@@ -2831,7 +3016,7 @@ void wallet_ui_service() {
     decision_pending = false;
     WalletUiDecisionCallback callback = decision_callback;
     decision_callback = nullptr;
-    const bool value = decision_value;
+    const bool value = decision_value && (!pairing_page || authorize_current_page());
     if (callback != nullptr)
       callback(value);
   }
@@ -2873,18 +3058,13 @@ bool wallet_ui_review_digest(uint8_t out[kReviewSealSize]) {
 }
 
 bool wallet_ui_review_authorize(const uint8_t expected[kReviewSealSize]) {
-  return expected && review_seal_valid &&
-         memcmp(expected, review_seal.digest, kReviewSealSize) == 0 &&
-         wallet_ui_review_authorize();
-}
-
-bool wallet_ui_review_authorize() {
-  if (!review_seal_valid || !board_display_review_ready())
-    return false;
-  if (!review_seal.displayed) {
-    review_seal_mark_displayed(&review_seal);
-  }
-  return review_seal_authorize_rendered(&review_seal, millis());
+#if HEXWALLET_ENABLE_LVGL
+  return expected && review_seal_valid && !pairing_page &&
+         memcmp(expected, review_seal.digest, kReviewSealSize) == 0 && authorize_current_page();
+#else
+  (void)expected;
+  return false;
+#endif
 }
 
 } // namespace hexwallet

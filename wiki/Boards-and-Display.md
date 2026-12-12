@@ -27,7 +27,7 @@ The `TX` and `RX` board pads reach the ROM UART0 pins, U1 pads 69 (GPIO37) and 7
 
 ## E-paper profiles
 
-The gallery contains 66 states and 132 individual 296 × 128 PNGs, rendered with host LVGL 9.5.0 and the firmware's panel conversion. The HTML view filters by language. The audit identifies each firmware artifact and lists outstanding physical measurements. [Bilingual gallery](UI-Gallery) · [HTML gallery](ui-gallery/index.html) · [UI audit](UI-Audit-2026-11-24)
+The gallery contains 66 states and 132 individual 296 × 128 PNGs, rendered with host LVGL 9.5.0 and the firmware's panel conversion. The HTML view filters by language. [Bilingual gallery](UI-Gallery) · [HTML gallery](ui-gallery/index.html) · [Current tests](Testing) · [UI audit of 2026-11-24](UI-Audit-2026-11-24)
 
 A 2.9-inch diagonal is not a protocol. The P4 board selects an explicit profile:
 
@@ -83,7 +83,11 @@ The approval barrier is released only after refresh succeeds. A reset readback f
 initialization and releases the reset output. BUSY must assert and then return idle. Failed reset,
 missing BUSY activity, timeout or SPI failure cannot release the approval barrier.
 
-With the display on the left and the bottom-side application keys facing the viewer, the PCB maps left to right to OK (GPIO30), Previous (GPIO31), Next (GPIO32) and Back (GPIO33). Previous and Next scroll long fields. OK selects Reject first. Select Approve and hold OK for 750 ms to authorize. Back rejects directly. A long press on the independent BOOT switch (GPIO35) controls USB data at runtime. Physical mounting awaits verification.
+With the display on the left and the bottom-side application keys facing the viewer, the PCB maps left to right to OK (GPIO30), Previous (GPIO31), Next (GPIO32) and Back (GPIO33). A long press on the independent BOOT switch (GPIO35) controls USB data at runtime. Physical mounting awaits verification.
+
+On the 296 × 128 review screen, Previous and Next move by text row. OK advances one page with overlapping text. At the end, another press selects Reject. Use Next to select approval and hold OK for 750 ms. Back rejects a pending phone request or closes a serial review. The pairing decision page repeats the six-digit code alongside all 64 hexadecimal characters of the phone key. [Review and pairing frames](UI-Gallery)
+
+Touch screens use the same 750 ms hold. Buttons are at least 44 pixels high on touch devices and stack vertically on screens narrower than 256 pixels. A press started before the panel is ready cannot authorize a request when the refresh finishes.
 
 Board initialization owns `lv_init()`, the LVGL 9 millisecond callback, the display and the keypad group. E-paper retains a native RGB565 framebuffer; color panels use `RGB565_SWAPPED` wire buffers. Global byte swapping is disabled so partial redraws cannot mutate retained pixels. Initialization failures release allocated display resources before a retry.
 

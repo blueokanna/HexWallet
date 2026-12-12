@@ -19,7 +19,10 @@ Protocol decisions were checked against these files at the same revision:
 - `consensus/core/src/hashing/tx.rs`: v0 transaction ID encoding, including exactly one payload length.
 - `consensus/core/src/hashing/sighash.rs`: all six v0 sighash modes.
 - `consensus/core/src/mass/mod.rs`: transaction size and mass equations.
+- `crypto/txscript/src/script_class.rs` and `standard.rs` define the version 0 P2SH script and its test vector. `crypto/addresses/src/lib.rs` assigns address version 8 to ScriptHash.
 
 Four synthetic transactions cover nonzero sequence/outpoint/lock time, maximum input/output counts, storage mass and nonempty payload encoding. Seventy-two sighashes are calculated independently with Python's BLAKE2b. A separate transfer is signed with the firmware's real BIP32 and Schnorr implementation, decoded by Protobuf, and checked using independent test-only secp256k1 arithmetic. Altering its digest must invalidate the signature. Every insufficient serializer capacity is also checked for erased output and an intact guard byte.
 
-These checks validate the v0 codec and signature equations, not node acceptance or activation rules for future transaction versions. Firmware signing currently rejects nonempty payloads because the approval screen does not review their semantics. The low-level hash/serializer tests still cover payloads. The returned bytes are a P2P `TransactionMessage`; gRPC `RpcTransaction` has a different schema.
+The phone test spends a P2PK input to one P2SH and one P2PK output. It checks both displayed addresses, script types, amounts, fee, exact Protobuf bytes and the Schnorr signature. Changing the destination script hash invalidates the signature. An unsupported input, a malformed script or a nonzero script version must fail before approval.
+
+These tests cover the v0 codec and signature equations. Node acceptance and activation rules for future versions require separate testing. Signing rejects nonempty payloads because the approval screen does not review their semantics. The returned bytes are a P2P `TransactionMessage`. The gRPC `RpcTransaction` schema differs.

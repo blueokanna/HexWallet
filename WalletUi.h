@@ -32,8 +32,11 @@ struct WalletUiTransactionReview {
   uint64_t fee_rate;
   const char *fee_text;
   const char *fee_label; // nullptr preserves MAX FEE; SOL uses EST. FEE
-  // Optional total spent (sum of outputs plus fee). Null hides the line.
+  // Optional aggregate. A subtotal must name its components in total_label.
   const char *total_text;
+  const char *total_label;
+  // Transaction-wide fields follow the summary, before any decision controls.
+  const char *details;
   // Optional honest caveat shown in warning colour (for example that ring
   // decoys are host-supplied and cannot be chain-verified offline).
   const char *note;
@@ -41,6 +44,8 @@ struct WalletUiTransactionReview {
   // Link-originated requests use on-device APPROVE/REJECT buttons instead of
   // the six-digit code that the serial host must echo back.
   bool show_decision_buttons;
+  // Only Bitcoin-family adapters that quote satoshis may omit amount or fee text.
+  bool use_satoshi_units;
 };
 
 using WalletUiDecisionCallback = void (*)(bool approved);
@@ -75,13 +80,11 @@ void wallet_ui_show_refusal(const char *reason);
 //
 // wallet_ui_show_transaction() hashes the exact strings it renders into a review
 // seal and shows its 8-character code under the review. The seal is armed only
-// after the panel reports the frame committed, and wallet_ui_review_authorize()
-// consumes it exactly once: displayed, fresh, unused. An approval that outlives
-// its own screen therefore cannot sign anything.
+// after the panel reports the frame committed. Authorization compares the
+// original request's digest and re-hashes the live labels before consuming it.
 bool wallet_ui_review_seal_code(char out[9]);
 bool wallet_ui_review_digest(uint8_t out[kReviewSealSize]);
 bool wallet_ui_review_authorize(const uint8_t expected[kReviewSealSize]);
-bool wallet_ui_review_authorize();
 void wallet_ui_show_pairing(uint32_t code, const char *fingerprint);
 void wallet_ui_service();
 

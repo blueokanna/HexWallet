@@ -26,6 +26,7 @@ bool page_visible, battery_low;
 uint8_t page_id;
 uint32_t now_ms = 100;
 unsigned writes;
+unsigned wallet_clears, totp_clears, link_resets, ui_locks;
 
 void check(bool ok, const char *expression, int line) {
   if (!ok) {
@@ -116,10 +117,10 @@ bool wallet_ui_review_authorize(const uint8_t expected[kReviewSealSize]) {
   page_visible = false;
   return true;
 }
-void wallet_session_clear() {}
-void wallet_totp_clear() {}
-void wallet_link_service_reset() {}
-void wallet_ui_set_authenticated(bool value) { CHECK(!value); }
+void wallet_session_clear() { ++wallet_clears; }
+void wallet_totp_clear() { ++totp_clears; }
+void wallet_link_service_reset() { ++link_resets; }
+void wallet_ui_set_authenticated(bool value) { CHECK(!value); ++ui_locks; }
 void beam_cli_reset() {}
 void clear_bitcoin_request(BitcoinSigningRequest *) {}
 void clear_evm_request(EvmSigningRequest *) {}
@@ -130,7 +131,7 @@ void clear_zcash_request(ZcashSigningRequest *) {}
 namespace {
 using namespace hexwallet;
 void check_closed() {
-  CHECK(!wallet_cli_is_authenticated() && !handle_open && !preferences_open && !provisioned && !challenge_active);
+  CHECK(!wallet_cli_is_authenticated() && !handle_open && !preferences_open && !provisioned && auth_state == AuthState::Locked);
   CHECK(!wallet_cli_review_active() && !wallet_usb_data_enabled());
   for (uint8_t byte : verifier) CHECK(byte == 0);
   for (uint8_t byte : salt) CHECK(byte == 0);
@@ -140,13 +141,16 @@ void provision() {
   char args[] = "test-pin-123 test-pin-123";
   provision_pin(args);
 }
-void submit_proof(const Bytes &expected_verifier) {
-  CHECK(challenge_active);
+std::string challenge_proof(const Bytes &expected_verifier) {
+  CHECK(auth_state == AuthState::Challenged);
   uint8_t proof[32];
   CHECK(crypto_hmac_sha256(expected_verifier.data(), expected_verifier.size(), challenge, sizeof(challenge), proof));
   char text[65];
   for (size_t i = 0; i < sizeof(proof); ++i) snprintf(text + 2 * i, 3, "%02x", proof[i]);
-  unlock(text);
+  return text;
+}
+void submit_proof(const Bytes &expected_verifier) {
+  unlock(challenge_proof(expected_verifier).c_str());
 }
 }
 
@@ -182,6 +186,58 @@ int main() {
   review();
   CHECK(authorize_transaction_review() && !authorize_transaction_review() && !transaction_pending);
   puts("cli-display-approval=pass");
+
+  wallet_usb_data_set(true);
+  const uint32_t usb_start = usb_data_enabled_at;
+  wallet_clears = totp_clears = link_resets = ui_locks = 0;
+  ++now_ms;
+  begin_challenge();
+  CHECK(auth_state == AuthState::Challenged && !wallet_cli_is_authenticated() && !current_transport_state().authenticated);
+  CHECK(wallet_clears && totp_clears && link_resets && ui_locks);
+  CHECK(wallet_usb_data_enabled() && usb_data_enabled_at == usb_start);
+  const std::string replaced = challenge_proof(stored_verifier);
+  begin_challenge();
+  unlock(replaced.c_str());
+  CHECK(!wallet_cli_is_authenticated() && auth_state == AuthState::Locked && failure_count == 1);
+  begin_challenge();
+  CHECK(auth_state == AuthState::Locked);
+  now_ms += 2000;
+  begin_challenge();
+  const std::string expired = challenge_proof(stored_verifier);
+  now_ms += HEXWALLET_CLI_SESSION_TIMEOUT_MS;
+  unlock(expired.c_str());
+  CHECK(!wallet_cli_is_authenticated() && auth_state == AuthState::Locked && failure_count == 1);
+  for (uint8_t byte : challenge) CHECK(byte == 0);
+
+  // Exercise both timeouts across the 32-bit millisecond rollover.
+  now_ms = UINT32_MAX - 10000;
+  CHECK(wallet_cli_init(true));
+  now_ms += 2000;
+  begin_challenge();
+  now_ms += HEXWALLET_CLI_SESSION_TIMEOUT_MS - 1;
+  const std::string consumed = challenge_proof(stored_verifier);
+  unlock(consumed.c_str());
+  CHECK(wallet_cli_is_authenticated() && failure_count == 0);
+  unlock(consumed.c_str());
+  CHECK(!wallet_cli_is_authenticated() && auth_state == AuthState::Locked);
+  now_ms = UINT32_MAX - 10000;
+  CHECK(wallet_cli_init(true));
+  begin_challenge();
+  submit_proof(stored_verifier);
+  now_ms += HEXWALLET_CLI_SESSION_TIMEOUT_MS - 1000;
+  page_visible = true;
+  review();
+  CHECK(wallet_cli_is_authenticated() && transaction_pending);
+  now_ms += 1000;
+  CHECK(!wallet_cli_is_authenticated() && !current_transport_state().authenticated);
+  CHECK(!authorize_transaction_review() && !transaction_pending && page_visible);
+  CHECK(!require_authentication());
+  begin_challenge();
+  const std::string locked = challenge_proof(stored_verifier);
+  wallet_cli_lock();
+  unlock(locked.c_str());
+  CHECK(!wallet_cli_is_authenticated() && auth_state == AuthState::Locked && !wallet_usb_data_enabled());
+  puts("cli-auth-lifecycle=pass");
   protected_storage = false;
   CHECK(wallet_cli_init(true));
   check_closed();
@@ -198,11 +254,11 @@ int main() {
   CHECK(wallet_cli_init(true) && !wallet_cli_is_authenticated());
   begin_challenge();
   unlock("incorrect");
-  CHECK(failure_count == 1 && !challenge_active && !wallet_cli_is_authenticated());
+  CHECK(failure_count == 1 && auth_state == AuthState::Locked && !wallet_cli_is_authenticated());
   now_ms += 300;
   CHECK(wallet_cli_init(true) && failure_count == 1);
   begin_challenge();
-  CHECK(!challenge_active);
+  CHECK(auth_state == AuthState::Locked);
   now_ms += 2000;
   begin_challenge();
   submit_proof(stored_verifier);

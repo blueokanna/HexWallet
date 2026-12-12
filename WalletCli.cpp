@@ -4,6 +4,8 @@
 #include <esp_system.h>
 #include <esp_timer.h>
 #include <nvs.h>
+#include <memory>
+#include <new>
 #include <stdlib.h>
 #include <string.h>
 
@@ -19,6 +21,7 @@
 #include "CryptoPrimitives.h"
 #include "DashTransaction.h"
 #include "EvmTransaction.h"
+#include "EvmReview.h"
 #include "KaspaTransaction.h"
 #include "RandomSource.h"
 #include "SensitiveLineBuffer.h"
@@ -72,23 +75,17 @@ uint32_t failure_count = 0;
 bool preferences_open = false;
 bool display_is_available = false;
 bool provisioned = false;
-bool authenticated = false;
-bool challenge_active = false;
-uint32_t authenticated_at = 0;
+enum class AuthState : uint8_t { Locked, Challenged, Unlocked };
+AuthState auth_state = AuthState::Locked;
+uint32_t auth_activity_at = 0;
 uint32_t retry_after = 0;
 uint8_t salt[kSaltSize];
 uint8_t verifier[kVerifierSize];
 uint8_t challenge[kChallengeSize];
 SensitiveLineBuffer<kLineSize> command_line;
-// The CLI and the USB APDU bridge run on the Arduino loop task, which the
-// sketch sizes at 32 KB (HEXWALLET_LOOP_TASK_STACK_SIZE). Measured with
-// -fstack-usage, `evm inspect` used 6688 bytes of frame and the APDU response
-// another 5004, a quarter of that stack for one command, so the large
-// request/response buffers live in BSS and are wiped at the end of each
-// request. Only one command runs at a time, so one pair suffices; a handler
-// must not hand either buffer to anything that outlives its own call.
+// CLI and USB APDU handlers run serially on the loop task. Keep the shared
+// byte buffer off its stack and wipe it before the next request.
 uint8_t cli_byte_scratch[UsbApduFrame::kCapacity + 4];
-char cli_text_scratch[kEvmReviewTextSize];
 // A constant bump in any adapter must fail the build, not overflow the one
 // buffer the CLI reuses across handlers.
 static_assert(UsbApduFrame::kCapacity + 4 <= sizeof(cli_byte_scratch),
@@ -268,6 +265,33 @@ void clear_wallet() {
   usb_apdu_frame.clear();
 }
 
+bool auth_expired() {
+  return auth_state != AuthState::Locked &&
+         millis() - auth_activity_at >= HEXWALLET_CLI_SESSION_TIMEOUT_MS;
+}
+
+void reset_auth_state() {
+  auth_state = AuthState::Locked;
+  auth_activity_at = 0;
+  secure_zero(challenge, sizeof(challenge));
+}
+
+void clear_auth_session() {
+  reset_auth_state();
+  wallet_totp_clear();
+  wallet_link_service_reset();
+  clear_wallet();
+  wallet_ui_set_authenticated(false);
+}
+
+// A new challenge replaces any old proof or session, preserving the USB deadline.
+void cancel_authentication() {
+  if (auth_state == AuthState::Unlocked)
+    clear_auth_session();
+  else
+    reset_auth_state();
+}
+
 void reset_auth_storage() {
   if (preferences_open)
     nvs_close(preferences);
@@ -310,12 +334,14 @@ void record_failure() {
 }
 
 bool require_authentication() {
-  if (!authenticated) {
+  if (!wallet_cli_is_authenticated()) {
+    if (auth_state == AuthState::Unlocked)
+      wallet_cli_lock();
     Serial.println("ERR locked; run auth begin, calculate the HMAC proof, then "
                    "auth unlock <proof-hex>");
     return false;
   }
-  authenticated_at = millis();
+  auth_activity_at = millis();
   return true;
 }
 
@@ -325,7 +351,7 @@ bool require_authentication() {
 // the aggregate out at each call site is how a flag gets forgotten.
 WalletTransportState current_transport_state() {
   WalletTransportState state;
-  state.authenticated = true;
+  state.authenticated = wallet_cli_is_authenticated();
   state.paired = false;
   state.trusted_display = display_is_available;
   state.battery_critical = battery_monitor_blocks_signing();
@@ -462,7 +488,7 @@ void show_status() {
   Serial.print("OK provisioned=");
   Serial.print(provisioned ? "yes" : "no");
   Serial.print(" authenticated=");
-  Serial.print(authenticated ? "yes" : "no");
+  Serial.print(wallet_cli_is_authenticated() ? "yes" : "no");
   Serial.print(" display=");
   Serial.print(display_is_available && board_display_operational() ? "available"
                                                                    : "absent");
@@ -530,6 +556,7 @@ void provision_pin(char *arguments) {
 }
 
 void begin_challenge() {
+  cancel_authentication();
   if (!provisioned) {
     Serial.println("ERR not-provisioned");
     return;
@@ -540,11 +567,13 @@ void begin_challenge() {
     Serial.println(retry_after - now);
     return;
   }
-  challenge_active = random_fill_checked(challenge, sizeof(challenge));
-  if (!challenge_active) {
+  if (!random_fill_checked(challenge, sizeof(challenge))) {
+    reset_auth_state();
     Serial.println("ERR entropy-unavailable");
     return;
   }
+  auth_activity_at = millis();
+  auth_state = AuthState::Challenged;
   Serial.print("OK challenge salt=");
   print_hex(salt, sizeof(salt));
   Serial.print(" iterations=");
@@ -555,7 +584,8 @@ void begin_challenge() {
 }
 
 void unlock(const char *proof_text) {
-  if (!challenge_active) {
+  if (auth_state != AuthState::Challenged || auth_expired()) {
+    cancel_authentication();
     Serial.println("ERR challenge-required");
     return;
   }
@@ -564,8 +594,7 @@ void unlock(const char *proof_text) {
   const bool decoded = decode_hex_exact(proof_text, supplied, sizeof(supplied));
   const bool calculated = crypto_hmac_sha256(
       verifier, sizeof(verifier), challenge, sizeof(challenge), expected);
-  challenge_active = false;
-  secure_zero(challenge, sizeof(challenge));
+  reset_auth_state();
   if (!decoded || !calculated ||
       !crypto_constant_time_equal(supplied, expected, sizeof(expected))) {
     secure_zero(supplied, sizeof(supplied));
@@ -577,8 +606,8 @@ void unlock(const char *proof_text) {
   secure_zero(expected, sizeof(expected));
   if (failure_count && !save_failures(0))
     return;
-  authenticated = true;
-  authenticated_at = millis();
+  auth_activity_at = millis();
+  auth_state = AuthState::Unlocked;
   retry_after = 0;
   Serial.println("OK unlocked");
 }
@@ -1753,12 +1782,12 @@ void inspect_evm_transaction(char *arguments) {
     return;
   pending_transaction_kind = PendingTransactionKind::Evm;
   const bool contract_call = pending_evm_transaction.has_call;
-  const char *asset = network->symbol;
-  if (contract_call) {
-    asset =
-        pending_evm_transaction.token != nullptr
-            ? pending_evm_transaction.token->symbol
-            : evm_token_standard_name(pending_evm_transaction.call.standard);
+  std::unique_ptr<EvmReviewText> text(new (std::nothrow) EvmReviewText);
+  WalletUiTransactionReview review{};
+  if (!text || !text->prepare(pending_evm_transaction, review)) {
+    clear_pending_transaction();
+    Serial.println("ERR incomplete-evm-review");
+    return;
   }
   Serial.println("BEGIN TRANSACTION REVIEW");
   Serial.print("network=");
@@ -1767,26 +1796,16 @@ void inspect_evm_transaction(char *arguments) {
   Serial.println(evm_transaction_type_text(pending_evm_transaction.type));
   Serial.print("from=");
   Serial.println(pending_evm_transaction.from_address);
-  bool recipient_is_zero = true;
-  for (size_t index = 0; index < kEvmAddressSize; ++index) {
-    if (pending_evm_transaction.call.recipient[index] != 0)
-      recipient_is_zero = false;
-  }
-  const bool layer_zero_peer =
-      pending_evm_transaction.call.standard == EvmTokenStandard::LayerZeroOft ||
-      pending_evm_transaction.call.standard == EvmTokenStandard::LayerZeroOnft;
-  const char *review_recipient =
-      layer_zero_peer && recipient_is_zero
-          ? pending_evm_transaction.remote_address_text
-          : pending_evm_transaction.recipient_address;
   Serial.print("asset=");
-  Serial.print(asset);
+  Serial.print(text->asset);
   Serial.print(" recipient=");
-  Serial.println(review_recipient);
+  Serial.println(review.outputs[0].address);
   Serial.print("amount=");
-  Serial.print(pending_evm_transaction.amount_text);
-  Serial.print(" ");
-  Serial.println(asset);
+  Serial.println(review.outputs[0].amount_text);
+  if (review.total_text) {
+    Serial.print("value-plus-max-gas=");
+    Serial.println(review.total_text);
+  }
   if (contract_call) {
     Serial.print("call=");
     Serial.print(
@@ -1869,56 +1888,11 @@ void inspect_evm_transaction(char *arguments) {
     Serial.println("ERR approval-unavailable; review-cleared");
     return;
   }
-  char display_amount[256];
-  char display_fee[112];
-  char output_label[96];
-  char *access_details = cli_text_scratch;
-  constexpr size_t kAccessDetailsCapacity = kEvmReviewTextSize;
-  if (!evm_review_details(pending_evm_transaction, access_details,
-                          kAccessDetailsCapacity)) {
-    clear_pending_transaction();
-    Serial.println("ERR incomplete-evm-review");
-    return;
-  }
-  if (access_details[0] != '\0')
-    Serial.println(access_details);
-  if (!evm_review_amount(pending_evm_transaction, asset, display_amount,
-                         sizeof(display_amount))) {
-    clear_pending_transaction();
-    Serial.println("ERR incomplete-evm-review");
-    return;
-  }
-  if (pending_evm_transaction.opaque ||
-      pending_evm_transaction.protocol != EvmProtocolCall::None) {
-    snprintf(output_label, sizeof(output_label), "%s",
-             evm_operation_text(pending_evm_transaction));
-  } else if (contract_call) {
-    snprintf(output_label, sizeof(output_label), "%s %s",
-             evm_token_standard_name(pending_evm_transaction.call.standard),
-             token_function_name(pending_evm_transaction.call.function));
-  } else {
-    snprintf(output_label, sizeof(output_label), "NATIVE TRANSFER");
-  }
-  snprintf(display_fee, sizeof(display_fee), "%s %s",
-           pending_evm_transaction.maximum_fee_text, network->symbol);
-  WalletUiTransactionReview review = {};
-  review.network = network->name;
-  review.output_count = 1;
-  review.outputs[0] = {0, display_amount, review_recipient, output_label,
-                       access_details};
-  review.fee_text = display_fee;
+  Serial.println(review.details);
   review.approval_code = approval;
-  if (pending_evm_transaction.opaque)
-    review.note = "UNDECODED CODE. The amount is native call value only. Code "
-                  "may move other assets or grant permissions. Verify the "
-                  "target and full data before approving.";
   wallet_ui_show_transaction(review);
   report_transaction_review(approval);
-  secure_zero(display_amount, sizeof(display_amount));
-  secure_zero(display_fee, sizeof(display_fee));
-  secure_zero(output_label, sizeof(output_label));
   secure_zero(approval, sizeof(approval));
-  secure_zero(cli_text_scratch, sizeof(cli_text_scratch));
 }
 
 void sign_evm_transaction(const char *approval_text) {
@@ -2082,27 +2056,8 @@ void inspect_kaspa_transaction(char *arguments) {
     Serial.println("ERR approval-unavailable; review-cleared");
     return;
   }
-  char amount_texts[kWalletUiMaxTransactionOutputs][32];
-  WalletUiTransactionReview review = {};
-  review.network = "KASPA";
-  review.fee = pending_kaspa_transaction.fee;
-  review.fee_text = amount;
-  review.approval_code = approval;
-  review.output_count = pending_kaspa_transaction.output_count;
-  for (size_t index = 0; index < pending_kaspa_transaction.output_count;
-       ++index) {
-    format_sompi(pending_kaspa_transaction.outputs[index].value,
-                 amount_texts[index], sizeof(amount_texts[index]));
-    review.outputs[index] = {
-        0, amount_texts[index],
-        pending_kaspa_transaction.outputs[index].address,
-        pending_kaspa_transaction.outputs[index].script_size == 34
-            ? "KASPA P2PK"
-            : "KASPA P2SH"};
-  }
-  wallet_ui_show_transaction(review);
-  report_transaction_review(approval);
-  secure_zero(amount_texts, sizeof(amount_texts));
+  report_transaction_review(
+      approval, wallet_show_code_review(pending_kaspa_transaction, approval));
   secure_zero(amount, sizeof(amount));
   secure_zero(approval, sizeof(approval));
 }
@@ -3156,10 +3111,13 @@ void wallet_cli_service() {
   battery_monitor_poll(millis());
   wallet_usb_data_service();
   wallet_totp_tick();
-  if (authenticated &&
-      millis() - authenticated_at >= HEXWALLET_CLI_SESSION_TIMEOUT_MS) {
-    wallet_cli_lock();
-    Serial.println("INFO session-expired-and-wallet-cleared");
+  if (auth_expired()) {
+    if (auth_state == AuthState::Challenged) {
+      reset_auth_state();
+    } else {
+      wallet_cli_lock();
+      Serial.println("INFO session-expired-and-wallet-cleared");
+    }
   }
   if (transaction_pending &&
       deadline_reached(millis(), transaction_expires_at)) {
@@ -3203,7 +3161,7 @@ void wallet_cli_service() {
 
 bool wallet_cli_is_authenticated() {
 #if HEXWALLET_ENABLE_CLI
-  return authenticated;
+  return auth_state == AuthState::Unlocked && !auth_expired();
 #else
   return false;
 #endif
@@ -3219,17 +3177,9 @@ bool wallet_cli_review_active() {
 
 void wallet_cli_lock() {
 #if HEXWALLET_ENABLE_CLI
-  authenticated = false;
-  challenge_active = false;
-  authenticated_at = 0;
-  secure_zero(challenge, sizeof(challenge));
   usb_data_enabled = false;
-  usb_apdu_frame.clear();
   discard_serial_input();
-  wallet_totp_clear();
-  wallet_link_service_reset();
-  clear_wallet();
-  wallet_ui_set_authenticated(false);
+  clear_auth_session();
 #endif
 }
 

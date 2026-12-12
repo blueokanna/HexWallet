@@ -1,5 +1,6 @@
 #include "WalletSigning.h"
 #include "BitcoinReview.h"
+#include "EvmReview.h"
 
 #include <Arduino.h>
 #include "RandomSource.h"
@@ -7,6 +8,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <new>
+#include <memory>
 
 #include "CryptoPrimitives.h"
 #include "CryptoNoteAddress.h"
@@ -679,9 +681,15 @@ namespace hexwallet
                                : "Rejected. Nothing was signed.");
     }
 
+    struct ReviewTotal
+    {
+      const char *text;
+      const char *label = nullptr;
+    };
+
     void show_review(const char *network_name, uint64_t fee, uint64_t fee_rate,
                      const char *fee_text, const WalletUiTransactionOutput *outputs,
-                     size_t output_count, const char *total_text = nullptr,
+                     size_t output_count, ReviewTotal total,
                      const char *note = nullptr, const char *fee_label = nullptr,
                      const char *approval_code = nullptr)
     {
@@ -700,7 +708,8 @@ namespace hexwallet
       review.fee_rate = fee_rate;
       review.fee_text = fee_text;
       review.fee_label = fee_label;
-      review.total_text = total_text;
+      review.total_text = total.text;
+      review.total_label = total.label;
       review.note = note;
       review.approval_code = approval_code;
       review.show_decision_buttons = approval_code == nullptr;
@@ -722,66 +731,27 @@ namespace hexwallet
 
     bool show_evm_review(const EvmSigningRequest &request)
     {
-      WalletUiTransactionOutput output = {};
-      char amount[256];
-      const char *asset = request.network == nullptr ? "?" : request.network->symbol;
-      if (request.has_call)
-      {
-        asset = request.token != nullptr
-                    ? request.token->symbol
-                    : evm_token_standard_name(request.call.standard);
-      }
-      if (!evm_review_amount(request, asset, amount, sizeof(amount))) return false;
-      bool recipient_zero = true;
-      for (size_t index = 0; index < kEvmAddressSize; ++index)
-      {
-        if (request.call.recipient[index] != 0)
-          recipient_zero = false;
-      }
-      const bool layer_zero_peer =
-          request.call.standard == EvmTokenStandard::LayerZeroOft ||
-          request.call.standard == EvmTokenStandard::LayerZeroOnft;
-      const char *recipient = layer_zero_peer && recipient_zero
-                                  ? request.remote_address_text
-                                  : request.recipient_address;
-      output = {0, amount, recipient,
-                request.has_call ? evm_token_standard_name(request.call.standard) : evm_operation_text(request)};
-      char details[kEvmReviewTextSize];
-      if (!evm_review_details(request, details, sizeof(details)))
+      std::unique_ptr<EvmReviewText> text(new (std::nothrow) EvmReviewText);
+      WalletUiTransactionReview review{};
+      if (!text || !text->prepare(request, review))
         return false;
-      output.details = details;
-      output.ownership_is_label = true; // Operation/standard names come from firmware enums.
-      char fee[128];
-      snprintf(fee, sizeof(fee), "%s %s", request.maximum_fee_text,
-               request.network == nullptr ? "?" : request.network->symbol);
-      show_review(request.network == nullptr ? "EVM" : request.network->symbol,
-                  request.maximum_fee, 0, fee, &output, 1, nullptr,
-                  request.opaque ? "UNDECODED CODE. The amount is native call value only. Code may move other assets or grant permissions. Approve only after independently verifying the target and every data byte." : nullptr);
+      review.show_decision_buttons = true;
+      wallet_ui_set_decision_callback(decision_callback);
+      wallet_ui_show_transaction(review);
       return true;
     }
 
     bool show_tron_review(const TronTransaction &request)
     {
       WalletUiTransactionOutput output = {};
-      char details[448];
+      char details[448 + kTronMemoTextSize];
       const TronTransferReview &review = request.review;
       const TronKind kind = review.kind;
       const bool native = kind == TronKind::Native;
-      const bool token = !native;
       const bool trc10 = kind == TronKind::Trc10;
       const bool nft = kind == TronKind::Trc721 || kind == TronKind::Trc1155;
       // fee_limit only exists for the contract-call shapes reviewed here.
       const bool charges_fee_limit = kind == TronKind::Trc20 || nft;
-      char memo[kTronMemoTextSize + 8] = {};
-      if (review.has_memo)
-      {
-        const int memo_written =
-            snprintf(memo, sizeof(memo), "\nMEMO\n%s", review.memo_text);
-        if (memo_written < 0 || static_cast<size_t>(memo_written) >= sizeof(memo))
-        {
-          return false;
-        }
-      }
       char precision[24] = {};
       if (trc10)
       {
@@ -803,15 +773,9 @@ namespace hexwallet
         written = snprintf(
             details, sizeof(details),
             "CONTRACT\n%s\nMETHOD\n%s\nSTANDARD\n%s\nTOKEN ID\n%s\n"
-            "UNREGISTERED: verify the contract address with the issuer\n"
-            "FEE LIMIT\n%llu.%06llu TRX\nEXPIRES (ms)\n%lld\nTXID\n%02x%02x%02x%02x%02x%02x%02x%02x%s",
-            review.token_contract_text, method, review.token_symbol,
-            review.token_id_text,
-            static_cast<unsigned long long>(review.fee_limit_sun / kTronSunPerTrx),
-            static_cast<unsigned long long>(review.fee_limit_sun % kTronSunPerTrx),
-            static_cast<long long>(review.expiration_ms),
-            review.tx_id[0], review.tx_id[1], review.tx_id[2], review.tx_id[3],
-            review.tx_id[4], review.tx_id[5], review.tx_id[6], review.tx_id[7], memo);
+             "UNREGISTERED: verify the contract address with the issuer\n",
+             review.token_contract_text, method, review.token_symbol,
+             review.token_id_text);
       }
       else if (trc10)
       {
@@ -819,42 +783,31 @@ namespace hexwallet
         // by these bytes, not by a symbol.
         written = snprintf(
             details, sizeof(details),
-            "TRC-10 ASSET ID\n%s\nPRECISION\n%s\nEXPIRES (ms)\n%lld\nTXID\n%02x%02x%02x%02x%02x%02x%02x%02x%s%s",
-            review.asset_id_text, precision,
-            static_cast<long long>(review.expiration_ms),
-            review.tx_id[0], review.tx_id[1], review.tx_id[2], review.tx_id[3],
-            review.tx_id[4], review.tx_id[5], review.tx_id[6], review.tx_id[7],
-            review.asset_registered ? "" : "\nASSET NOT REGISTERED", memo);
+             "TRC-10 ASSET ID\n%s\nPRECISION\n%s\n%s", review.asset_id_text, precision,
+             review.asset_registered ? "" : "ASSET NOT REGISTERED\n");
       }
-      else if (token)
+      else if (!native)
       {
         written = snprintf(
             details, sizeof(details),
-            "CONTRACT\n%s\nMETHOD\n%s\nFEE LIMIT\n%llu.%06llu TRX\nEXPIRES (ms)\n%lld\nTXID\n%02x%02x%02x%02x%02x%02x%02x%02x%s%s",
-            review.token_contract_text, method,
-            static_cast<unsigned long long>(review.fee_limit_sun / kTronSunPerTrx),
-            static_cast<unsigned long long>(review.fee_limit_sun % kTronSunPerTrx),
-            static_cast<long long>(review.expiration_ms),
-            review.tx_id[0], review.tx_id[1], review.tx_id[2], review.tx_id[3],
-            review.tx_id[4], review.tx_id[5], review.tx_id[6], review.tx_id[7],
-            review.token_user_declared ? "\nTOKEN NOT VERIFIED" : "", memo);
-      }
-      else
-      {
-        written = snprintf(
-            details, sizeof(details),
-            "EXPIRES (ms)\n%lld\nTXID\n%02x%02x%02x%02x%02x%02x%02x%02x%s",
-            static_cast<long long>(review.expiration_ms),
-            review.tx_id[0], review.tx_id[1], review.tx_id[2], review.tx_id[3],
-            review.tx_id[4], review.tx_id[5], review.tx_id[6], review.tx_id[7], memo);
+             "CONTRACT\n%s\nMETHOD\n%s\n%s", review.token_contract_text, method,
+             review.token_user_declared ? "TOKEN NOT VERIFIED\n" : "");
       }
       if (written < 0 || static_cast<size_t>(written) >= sizeof(details))
+        return false;
+      char txid[2 * kTronTxIdSize + 1];
+      chain_hex(review.tx_id, sizeof(review.tx_id), txid, sizeof(txid));
+      const size_t remaining = sizeof(details) - static_cast<size_t>(written);
+      const int tail = snprintf(details + written, remaining, "FROM\n%s\nEXPIRES (ms)\n%lld\nTXID\n%s%s%s",
+                                review.owner_text, static_cast<long long>(review.expiration_ms), txid,
+                                review.has_memo ? "\nMEMO\n" : "", review.has_memo ? review.memo_text : "");
+      if (tail < 0 || static_cast<size_t>(tail) >= remaining)
         return false;
       const char *ownership =
           native  ? "NATIVE"
           : trc10 ? (review.asset_registered ? review.token_symbol : "UNREGISTERED")
                   : review.token_symbol;
-      output = {0, review.amount_text, review.recipient_text, ownership, details};
+      output = {0, review.amount_text, review.recipient_text, ownership, details, native};
       char fee[64] = {};
       if (charges_fee_limit)
       {
@@ -864,6 +817,7 @@ namespace hexwallet
       }
       const char *note =
           nft     ? "Offline NFT review. Only the canonical safeTransferFrom with an empty data tail is accepted. The contract is not registered: verify its address independently; metadata and ownership are not verified."
+          : native ? "The network calculates the TRX fee at execution using account resources and network parameters."
           : trc10 ? (review.asset_registered
                          ? "Offline review. The TRC-10 id and precision are pinned to the on-chain issuance record in firmware; recipient and amount are re-derived from the signed bytes."
                          : "Unregistered TRC-10 asset. The issuer chose this identifier and defines its precision, so the amount is the exact base-unit count the chain will move. Verify the asset id before approving.")
@@ -871,8 +825,8 @@ namespace hexwallet
               ? "Offline review. This TRC-20 contract was declared on this device; its symbol and decimals are unverified claims. Verify the contract address with the issuer before approving."
               : "Offline review. Expiration, ref block and energy/bandwidth state are checked by the phone. Token identity and decimals come from the registered contract.";
       show_review("TRON", charges_fee_limit ? review.fee_limit_sun : 0, 0,
-                  charges_fee_limit ? fee : nullptr, &output, 1, nullptr, note,
-                  charges_fee_limit ? "FEE LIMIT" : nullptr);
+                  charges_fee_limit ? fee : "TRX", &output, 1, {}, note,
+                  charges_fee_limit ? "ENERGY FEE LIMIT" : "FEE SET ON CHAIN");
       return true;
     }
 
@@ -930,7 +884,7 @@ namespace hexwallet
           if (added < 0 || static_cast<size_t>(added) >= sizeof(details) - written) return false;
         }
         const WalletUiTransactionOutput authority{0, operation, review.to[0], "GRANTEE", details, true};
-        show_review(review.chain->symbol, review.fee, 0, review.fee_text, &authority, 1, nullptr,
+        show_review(review.chain->symbol, review.fee, 0, review.fee_text, &authority, 1, {},
                     grant ? "This grantee can spend up to the limit to any recipient without your further approval. An existing bank-send grant is replaced." :
                             "Removes this grantee's bank-send authority over your account.", "FEE");
         return true;
@@ -971,7 +925,7 @@ namespace hexwallet
       }
       show_review(review.chain == nullptr ? "COSMOS" : review.chain->symbol,
                   review.fee, 0, review.fee_text, outputs, review.message_count,
-                  total,
+                  {total},
                    review.source_channel[0] ? "Cross-chain transfer. Channel state, destination time and relay must be checked on chain." :
                    review.denom_registered ? "Verify the chain ID, account number and sequence supplied by the phone."
                                            : "Verify the denom. Each amount is in exact base units.",
@@ -1019,8 +973,7 @@ namespace hexwallet
         return false;
       snprintf(fee, sizeof(fee), "%lu.%07lu XLM", static_cast<unsigned long>(v.fee / kStellarStroops),
                static_cast<unsigned long>(v.fee % kStellarStroops));
-      show_review("STELLAR", v.fee, 0, fee, outputs, v.operation_count,
-                  "Amounts and asset identities shown per operation", note, "MAXIMUM FEE");
+      show_review("STELLAR", v.fee, 0, fee, outputs, v.operation_count, {}, note, "MAX FEE");
       return true;
     }
 
@@ -1057,10 +1010,16 @@ namespace hexwallet
         if (n < 0 || static_cast<size_t>(n) >= sizeof(scratch.details))
           return false;
       }
-      const int fee_written = snprintf(scratch.fee, sizeof(scratch.fee), "%llu.%06llu ALGO",
-                                       static_cast<unsigned long long>(v.fee / 1000000ULL),
-                                       static_cast<unsigned long long>(v.fee % 1000000ULL));
-      if (fee_written < 0 || static_cast<size_t>(fee_written) >= sizeof(scratch.fee))
+      const auto format_algo = [](uint64_t amount, char (&text)[56]) {
+        const int n = snprintf(text, sizeof(text), "%llu.%06llu ALGO",
+                               static_cast<unsigned long long>(amount / 1000000ULL),
+                               static_cast<unsigned long long>(amount % 1000000ULL));
+        return n > 0 && static_cast<size_t>(n) < sizeof(text);
+      };
+      char total[56];
+      const bool native = v.kind == AlgorandKind::Payment;
+      if (!format_algo(v.fee, scratch.fee) ||
+          (native && (v.amount > UINT64_MAX - v.fee || !format_algo(v.amount + v.fee, total))))
         return false;
       const int note_written = snprintf(scratch.note, sizeof(scratch.note),
                                         "ALGORAND MAINNET\nFROM\n%s\nPATH\nm/44'/283'/0'/0'/%lu'\n"
@@ -1073,9 +1032,10 @@ namespace hexwallet
                                         v.lease_hex[0] ? v.lease_hex : "NONE", v.note_hex[0] ? v.note_hex : "NONE");
       if (note_written < 0 || static_cast<size_t>(note_written) >= sizeof(scratch.note))
         return false;
-      scratch.output = {v.amount, v.amount_text, v.recipient, "EXTERNAL", scratch.details, true};
+      scratch.output = {v.amount, v.amount_text, v.recipient,
+                        !strcmp(v.sender, v.recipient) ? "OWN ACCOUNT" : "EXTERNAL", scratch.details, true};
       show_review("ALGORAND", v.fee, 0, scratch.fee, &scratch.output, 1,
-                  v.amount_text, scratch.note, "FEE");
+                  {native ? total : nullptr}, scratch.note, "FEE");
       return true;
     }
 
@@ -1124,7 +1084,7 @@ namespace hexwallet
       if (note_written < 0 || static_cast<size_t>(note_written) >= sizeof(scratch.note))
         return false;
       show_review("NEAR", 0, 0, "NOT IN TRANSACTION", scratch.outputs, v.action_count,
-                  v.total_text, scratch.note, "NETWORK FEE");
+                  {v.total_text, "TRANSFER TOTAL"}, scratch.note, "NETWORK FEE");
       return true;
     }
 
@@ -1173,7 +1133,7 @@ namespace hexwallet
       if (n < 0 || static_cast<size_t>(n) >= sizeof(scratch.note))
         return false;
       show_review("TEZOS", v.total_fee, 0, scratch.fee, scratch.outputs, v.operation_count,
-                  scratch.total, scratch.note, "OPERATION FEES");
+                  {scratch.total, "TRANSFER TOTAL"}, scratch.note, "OPERATION FEES");
       return true;
     }
 
@@ -1202,7 +1162,11 @@ namespace hexwallet
         memcpy(details + used, tag, static_cast<size_t>(n) + 1);
       }
       output = {v.amount_drops, v.amount_text, v.destination_text, "EXTERNAL", details, true};
-      show_review("XRP", v.fee_drops, 0, v.fee_text, &output, 1, v.amount_text,
+      char total[40];
+      if (v.amount_drops > UINT64_MAX - v.fee_drops ||
+          !xrp_format_amount(v.amount_drops + v.fee_drops, total, sizeof(total)))
+        return false;
+      show_review("XRP", v.fee_drops, 0, v.fee_text, &output, 1, {total},
                   "Offline review. Sequence and last ledger are supplied by the phone; "
                   "the ledger must be current at submission. A destination tag is required "
                   "by some exchanges: verify it independently. No memo, invoice id, paths, "
@@ -1262,30 +1226,36 @@ namespace hexwallet
         memcpy(note + used, warning, strlen(warning) + 1);
       }
       show_review(request.review.symbol, 0, 0, request.review.fee, outputs,
-                  calls == 0 ? 1 : calls, nullptr, note, "FEE", approval_code);
+                  calls == 0 ? 1 : calls, {}, note, "FEE", approval_code);
       return true;
     }
 
-    void show_kaspa_review(const KaspaTransaction &request)
+    bool show_kaspa_review(const KaspaTransaction &request, const char *approval_code = nullptr)
     {
+      static_assert(kKaspaMaxOutputs <= kWalletUiMaxTransactionOutputs, "Kaspa review must display every output");
+      if (request.output_count == 0 || request.output_count > kKaspaMaxOutputs)
+        return false;
       WalletUiTransactionOutput outputs[kWalletUiMaxTransactionOutputs] = {};
       char amounts[kWalletUiMaxTransactionOutputs][32] = {};
-      const size_t count = request.output_count > kWalletUiMaxTransactionOutputs
-                               ? kWalletUiMaxTransactionOutputs
-                               : request.output_count;
-      for (size_t index = 0; index < count; ++index)
+      for (size_t index = 0; index < request.output_count; ++index)
       {
+        const auto &output = request.outputs[index];
+        const auto type = kaspa_script_type(output.script_version, output.script, output.script_size);
+        if (type == KaspaScriptType::Unsupported)
+          return false;
         snprintf(amounts[index], sizeof(amounts[index]), "%llu.%08lu KAS",
-                 static_cast<unsigned long long>(request.outputs[index].value / kKaspaSompiPerKaspa),
-                 static_cast<unsigned long>(request.outputs[index].value % kKaspaSompiPerKaspa));
-        outputs[index] = {request.outputs[index].value, amounts[index],
-                          request.outputs[index].address, "KASPA"};
+                 static_cast<unsigned long long>(output.value / kKaspaSompiPerKaspa),
+                 static_cast<unsigned long>(output.value % kKaspaSompiPerKaspa));
+        outputs[index] = {output.value, amounts[index], output.address,
+                          type == KaspaScriptType::P2pk ? "KASPA P2PK" : "KASPA P2SH"};
       }
       char fee[64];
       snprintf(fee, sizeof(fee), "%llu.%08lu KAS",
                static_cast<unsigned long long>(request.fee / kKaspaSompiPerKaspa),
                static_cast<unsigned long>(request.fee % kKaspaSompiPerKaspa));
-      show_review("KASPA", request.fee, 0, fee, outputs, count);
+      show_review("KASPA", request.fee, 0, fee, outputs, request.output_count,
+                  {}, nullptr, "FEE", approval_code);
+      return true;
     }
 
     bool show_zcash_review(const ZcashSigningRequest &request, const char *approval_code = nullptr)
@@ -1332,7 +1302,7 @@ namespace hexwallet
       }
       char fee[32];
       if (!format_amount(request.fee, fee)) return false;
-      show_review(network->name, request.fee, 0, fee, outputs, shown, nullptr,
+      show_review(network->name, request.fee, 0, fee, outputs, shown, {},
                   has_p2sh_input
                       ? "P2SH inputs list the t3 address whose redeem script is spent. The firmware re-hashes that script against the address before signing."
                       : nullptr, "FEE", approval_code);
@@ -1389,7 +1359,7 @@ namespace hexwallet
                      "decision made after broadcast; this device cannot see or "
                      "verify it, and an unlocked transaction is not confirmed. "
                    : "");
-      show_review("DASH", request.fee, 0, fee, outputs, shown, nullptr, note, "FEE");
+      show_review("DASH", request.fee, 0, fee, outputs, shown, {}, note, "FEE");
       return true;
     }
 
@@ -1420,7 +1390,7 @@ namespace hexwallet
       }
       WalletUiTransactionOutput outputs[] = {{payment.amount, amount, receiver, "EXTERNAL", id, true},
                                              {payment.change, change, change_address, "CHANGE", nullptr, true}};
-      show_review("RYO", payment.fee, 0, fee, outputs, payment.change ? 2 : 1, total,
+      show_review("RYO", payment.fee, 0, fee, outputs, payment.change ? 2 : 1, {total},
                   "Ring members supplied by phone. Chain membership is unverified offline.", "FEE");
       return true;
     }
@@ -1441,7 +1411,7 @@ namespace hexwallet
         chain_hex(bytes,sizeof(bytes),id+12,sizeof(id)-12);
       }
       WalletUiTransactionOutput outputs[] = {{r.amount,amount,receiver,"EXTERNAL",id,true},{r.change,change,payer,"CHANGE",nullptr,true}};
-      show_review("ZANO",kZanoPhoneFee,0,fee,outputs,r.change ? 2 : 1,total,
+      show_review("ZANO",kZanoPhoneFee,0,fee,outputs,r.change ? 2 : 1,{total},
                   "Ring members supplied by phone. Chain membership is unverified offline.","FEE");
       return true;
     }
@@ -1462,9 +1432,7 @@ namespace hexwallet
       WalletUiTransactionOutput outputs[kWalletUiMaxTransactionOutputs] = {};
       char amounts[kWalletUiMaxTransactionOutputs][32] = {};
       char addresses[kWalletUiMaxTransactionOutputs][kCryptoNoteMaxAddressSize] = {};
-      const size_t count = request.output_count > kWalletUiMaxTransactionOutputs
-                               ? kWalletUiMaxTransactionOutputs
-                               : request.output_count;
+      const size_t count = request.output_count;
       uint64_t external_total = 0;
       for (size_t index = 0; index < count; ++index)
       {
@@ -1484,8 +1452,11 @@ namespace hexwallet
         }
         outputs[index] = {output.amount, amounts[index], addresses[index],
                           output.change ? "CHANGE" : "EXTERNAL", nullptr, true};
-        if (!output.change)
+        if (!output.change) {
+          if (output.amount > UINT64_MAX - external_total)
+            return false;
           external_total += output.amount;
+        }
       }
       char fee[64];
       snprintf(fee, sizeof(fee), "%llu.%012llu %s",
@@ -1493,6 +1464,8 @@ namespace hexwallet
                static_cast<unsigned long long>(request.summary.fee % 1000000000000ULL),
                symbol);
       char total[64];
+      if (external_total > UINT64_MAX - request.summary.fee)
+        return false;
       const uint64_t spent = external_total + request.summary.fee;
       snprintf(total, sizeof(total), "%llu.%012llu %s",
                static_cast<unsigned long long>(spent / 1000000000000ULL),
@@ -1502,7 +1475,7 @@ namespace hexwallet
                "Ring %u decoys supplied by phone; chain membership cannot be "
                "verified offline.",
                static_cast<unsigned>(request.ring_size));
-      show_review(symbol, request.summary.fee, 0, fee, outputs, count, total, note);
+      show_review(symbol, request.summary.fee, 0, fee, outputs, count, {total}, note, "FEE");
       return true;
     }
 
@@ -1520,7 +1493,7 @@ namespace hexwallet
             (request.program.call == SolanaProgramCall::Delegate ? "Delegate existing stake" : "Deactivate stake");
         WalletUiTransactionOutput output{0, action, nullptr, nullptr, details};
         snprintf(fee, sizeof(fee), "%llu lamports", static_cast<unsigned long long>(request.estimated_fee));
-        show_review("SOLANA", request.estimated_fee, 0, fee, &output, 1, nullptr,
+        show_review("SOLANA", request.estimated_fee, 0, fee, &output, 1, {},
             swap ? "Raw token units. Verify input and output mints from the pool vaults on the intended cluster." :
                    "Applies to the existing stake account balance. Check its balance, authority and cluster before broadcasting.",
             "EST. FEE");
@@ -1591,12 +1564,12 @@ namespace hexwallet
           outputs[i].details = details[i];
         }
       }
-      char fee[32], total[80], sol_total[32];
+      char fee[32], sol_total[32];
       amount_text(request.estimated_fee, fee, sizeof(fee));
       amount_text(request.total_lamports + request.estimated_fee, sol_total, sizeof(sol_total));
-      snprintf(total, sizeof(total), "%s%s", sol_total, has_tokens ? " (SOL only; tokens listed above)" : "");
       show_review("SOLANA", request.estimated_fee, 0, fee, outputs, request.transfer_count,
-                  total, has_token_2022 ? "TOKEN-2022 mint extensions (transfer fee, hook) cannot be verified offline: the recipient may receive less than shown. Verify the mint with the issuer. Instructions requiring extra hook accounts are rejected. Token names/owners are not authenticated; decimals are checked on-chain." : has_user_declared ? "One or more mints use a token you declared on this device. The symbol is a local label, not an issuer record; verify the full mint before approving. Account owners are not authenticated offline; decimals are checked on-chain. SOL fee is estimated; phone checks blockhash and cluster."
+                  {sol_total, has_tokens ? "EST. SOL ONLY" : "EST. TOTAL"},
+                  has_token_2022 ? "TOKEN-2022 mint extensions (transfer fee, hook) cannot be verified offline: the recipient may receive less than shown. Verify the mint with the issuer. Instructions requiring extra hook accounts are rejected. Token names/owners are not authenticated; decimals are checked on-chain." : has_user_declared ? "One or more mints use a token you declared on this device. The symbol is a local label, not an issuer record; verify the full mint before approving. Account owners are not authenticated offline; decimals are checked on-chain. SOL fee is estimated; phone checks blockhash and cluster."
                                                                                                                                                                                                                                                                                                                                     : has_tokens          ? "Verify the full mint and destination TOKEN ACCOUNT. Token names and account owners are not authenticated offline. Decimals are checked on-chain. SOL fee is estimated; phone checks blockhash and cluster."
                                                                                                                                                                                                                                                                                                                                                           : "Offline fee estimate. Blockhash freshness and cluster require phone-side verification.",
                   "EST. FEE");
@@ -1645,7 +1618,11 @@ namespace hexwallet
         }
         break;
       case WalletSigningKind::Kaspa:
-        show_kaspa_review(active.request.kaspa);
+        if (!show_kaspa_review(active.request.kaspa))
+        {
+          wallet_signing_clear();
+          return WalletSigningError::InvalidArgument;
+        }
         break;
       case WalletSigningKind::Zcash:
         if (!show_zcash_review(active.request.zcash))
@@ -1760,6 +1737,11 @@ namespace hexwallet
     }
 
   } // namespace
+
+  bool wallet_show_code_review(const KaspaTransaction &request, const char *approval_code)
+  {
+    return approval_code && show_kaspa_review(request, approval_code);
+  }
 
   bool wallet_show_code_review(const ChainTransaction &request, const char *approval_code)
   {

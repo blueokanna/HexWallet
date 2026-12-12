@@ -8,7 +8,7 @@ $arguments = @('-S', (Join-Path $PSScriptRoot 'ui'), '-B', $out, '-A', 'x64')
 if ($env:HEXWALLET_LVGL_DIR) { $arguments += "-DLVGL_SOURCE_DIR=$env:HEXWALLET_LVGL_DIR" }
 & cmake @arguments
 if ($LASTEXITCODE -ne 0) { throw 'UI test configure failed' }
-& cmake --build $out --config Release --parallel 4 --target ui_test board_p4_eink_test board_s3_display_test
+& cmake --build $out --config Release --parallel 4
 if ($LASTEXITCODE -ne 0) { throw 'UI test build failed' }
 & ctest --test-dir $out -C Release --output-on-failure
 if ($LASTEXITCODE -ne 0) { throw 'UI or board runtime regression failed' }

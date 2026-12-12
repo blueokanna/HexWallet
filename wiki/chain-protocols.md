@@ -1369,9 +1369,7 @@ Transaction，也不是 JSON。设备返回 65 字节 `r || s || v`（`v = 27 + 
 
 屏幕显示收款地址（Base58Check）、金额（原生 `TRX`、注册代币符号与精度，或 TRC-10 的精确
 base unit）、TRC-20 的 `METHOD`、TRC-10 的 `TRC-10 ASSET ID` 与 `PRECISION`、合约地址、
-`FEE LIMIT`、`MEMO`（若存在）、过期时间（毫秒）与 txID 前 8 字节。未登记 TRC-10 资产额外
-显示 `ASSET NOT REGISTERED`。备注写明：过期时间、ref block、带宽/能量状态由手机侧校验；
-离线设备不声称知道链上实际手续费。
+发送地址、`MEMO`（若存在）、过期时间（毫秒）及完整的 32 字节 txID。原生 TRX 和 TRC-10 转账的费用由网络在执行时以 TRX 结算。合约调用以 TRX 显示交易指定的能量费用上限。未登记的 TRC-10 资产另行显示 `ASSET NOT REGISTERED`。
 
 ### 证据与局限
 

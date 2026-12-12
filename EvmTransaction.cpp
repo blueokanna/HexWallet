@@ -1104,6 +1104,35 @@ namespace hexwallet
     return true;
   }
 
+  // The signed envelope bounds the gas component. Some networks charge
+  // additional fees, so the UI names the two components of this subtotal.
+  bool evm_review_native_total(const EvmSigningRequest &request, char *out, size_t capacity)
+  {
+    if (!out || !capacity)
+      return false;
+    out[0] = '\0';
+    if (!request.network || !request.network->symbol || request.has_call || request.opaque ||
+        request.contract_creation || request.protocol != EvmProtocolCall::None || request.data_size != 0)
+      return false;
+    uint8_t total[kEvmUint256Size];
+    uint64_to_uint256(request.maximum_fee, total);
+    unsigned carry = 0;
+    for (size_t i = sizeof(total); i-- > 0;)
+    {
+      const unsigned sum = request.amount[i] + total[i] + carry;
+      total[i] = static_cast<uint8_t>(sum);
+      carry = sum >> 8;
+    }
+    char amount[kEvmAmountTextSize];
+    if (carry || !uint256_to_text(total, 18, amount))
+      return false;
+    const int n = snprintf(out, capacity, "%s %s", amount, request.network->symbol);
+    if (n > 0 && static_cast<size_t>(n) < capacity)
+      return true;
+    out[0] = '\0';
+    return false;
+  }
+
   const char *evm_operation_text(const EvmSigningRequest &request)
   {
     if (request.protocol == EvmProtocolCall::LidoSubmit) return "LIDO STAKE ETH";

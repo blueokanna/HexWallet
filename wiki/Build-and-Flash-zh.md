@@ -39,7 +39,7 @@ arduino-cli core install esp32:esp32@3.3.13
 ./tools/build_p4_board.ps1
 ```
 
-无屏 CLI（不要 LVGL，不要面板）：
+无屏 CLI 构建省去 LVGL 和显示驱动。
 
 ```powershell
 arduino-cli compile --fqbn esp32:esp32:esp32s3:PartitionScheme=min_spiffs `
@@ -62,11 +62,19 @@ P4 无屏版将最后一个命令的目标改为 `esp32p4`，仍使用 6 号板�
 | --- | --- |
 | `HEXWALLET_BOARD` | 选择引脚、面板和默认值 |
 | `HEXWALLET_ENABLE_LVGL` | `0` 时整个 UI 不编译；6 号板自动如此 |
-| `HEXWALLET_ALLOW_HOST_ONLY_CONFIRMATION` | `1` 时无屏构建可在串口批准；仍然只限串口 |
+| `HEXWALLET_ALLOW_HOST_ONLY_CONFIRMATION` | 仅主机测试允许无屏串口确认。设备构建将此宏设为 `1` 会触发编译错误 |
 
 ## Flash 分区
 
-7 号板的外置 NOR 容量决定分区布局。默认构建面向 32 MiB；原工程 U7 的 WT25Q64X 为 64 Mbit，实装后选 8 MiB。使用原生 USB Serial/JTAG 的 8 MiB 空板可用 `./tools/build_p4_board.ps1 -FlashSizeMiB 8 -UsbSerialJtag` 构建。两种布局的出厂镜像均为 8,388,608 字节，起始地址为 `0x0`，两个 OTA 槽分别从 `0x10000` 和 `0x410000` 开始，每槽 3,932,160 字节。8 MiB 布局的 LittleFS 位于 `0x7d0000`，容量为 128 KiB。32 MiB 布局的 LittleFS 位于 `0x800000`，容量为 24 MiB。预编译 SDK 生成的诊断镜像禁止写入认证凭据。
+7 号板按实装 NOR 容量选择分区布局，再指定屏幕和串口。原工程 U7 标注为 64 Mbit 的 WT25Q64X。[COM6 实测板](validation#com6-bring-up)使用 8 MiB W25Q64JV 和 E029A01N16C355 屏幕。使用 README 中的独立 LVGL 目录时，另加 `-Lvgl $env:HEXWALLET_LVGL_DIR`。
+
+| 配置 | `tools/build_p4_board.ps1` 参数 | 输出目录 |
+| --- | --- | --- |
+| 32 MiB、SSD1680、UART | `-FlashSizeMiB 32` | `build/hexwallet-p4-v3` |
+| 8 MiB、SSD1680、UART | `-FlashSizeMiB 8` | `build/hexwallet-p4-v3-8mb` |
+| 8 MiB、N16、USB Serial/JTAG | `-FlashSizeMiB 8 -UsbSerialJtag -E029A01N16C355` | `build/hexwallet-p4-v3-8mb-usb-n16c355` |
+
+两种布局的出厂镜像均为 8,388,608 字节，起始地址为 `0x0`，两个 OTA 槽分别从 `0x10000` 和 `0x410000` 开始，每槽 3,932,160 字节。8 MiB 布局的 LittleFS 位于 `0x7d0000`，容量为 128 KiB。32 MiB 布局的 LittleFS 位于 `0x800000`，容量为 24 MiB。预编译 SDK 生成的诊断镜像禁止写入认证凭据。
 
 U7 空焊时，ESP32-P4 仍可从 USB ROM 下载并运行内部 SRAM 诊断。普通钱包镜像需要外置 Flash 才能断电保存。P4 v3.1–v3.99 的板级探测命令见 [SRAM 诊断](../tools/p4_ram_probe/README.md)。
 
@@ -101,22 +109,15 @@ arduino-cli upload -p COM7 --fqbn esp32:esp32:esp32s3:PartitionScheme=min_spiffs
 
 这个上传命令对应上面的 S3 显示版。上传其他配置时使用与其编译命令完全一致的 FQBN 和构建产物。
 
-串口控制台：115200 8N1。开机会打印板名、自检结果，最后是
-`HexWallet authenticated CLI ready; use help`。
+UART 参数为 115200 8N1。使用预编译 SDK 的 7 号板会报告 `INFO diagnostic CLI only; protected credential storage unavailable`。凭据存储可用且初始化成功时，固件报告 `HexWallet authenticated CLI ready; use help`。此时认证服务已就绪，会话仍处于锁定状态。
 
 ## 安全启动、Flash 加密、eFuse
 
-动 eFuse 之前先读完：
-
-- 先在牺牲板上验证恢复镜像、签名密钥备份和回滚路径。烧错的 eFuse 不能靠 OTA 救回来。
-- `HEXWALLET_REQUIRE_VERIFIED_BOOT` 默认是 0；设为 1 后，固件会拒绝未满足安全启动和 Flash 加密要求的操作。该宏不负责烧写 eFuse，也不替代密钥托管和本地审阅门禁。当前托管后端尚未接通，不能据此认为关闭启动检查就能使用钱包。
-- 只开 Flash 加密不开安全启动，保护的是静态数据，不是代码真实性。
-- 应用会报告 `running_from_ota_slot`，但不实现防回滚；防回滚是 bootloader 的设置。
+- eFuse 烧写不可逆。烧写前应在测试板上验证恢复镜像、签名密钥备份和回滚路径。
+- `HEXWALLET_REQUIRE_VERIFIED_BOOT` 在 7 号板默认为 `1`，其余板型默认为 `0`。启用后，签名须通过安全启动、启动密钥策略、Flash 加密和受保护凭据存储检查。该宏不会烧写 eFuse。安全托管和本地审阅仍为必要条件。
+- Flash 加密保护静态数据，安全启动验证代码真实性。7 号板的凭据存储还要求 NVS 加密。
+- 应用程序报告 `running_from_ota_slot`，防回滚由引导程序控制。
 
 ## 尺寸
 
-完整向量套件默认不编进设备镜像（`HEXWALLET_DEVICE_SELF_TESTS=0`）：461 KiB 的 `.bss` 在 320 KiB DRAM
-段里放不下。CI 在 host 上跑这些向量。样机上要用就加 `-DHEXWALLET_DEVICE_SELF_TESTS=1`，镜像会很大。
-
-加密 worker 的栈是 24 KiB，单任务超时 120 秒；loop 任务 32 KiB。改大缓冲区之后，用
-`wallet_worker_stack_free()` 看高水位，别凭感觉。
+设备镜像默认不包含完整测试向量（`HEXWALLET_DEVICE_SELF_TESTS=0`）。CI 在主机上运行该套件。加密任务默认使用 24 KiB 栈，单次任务超时为 120 秒。主循环任务使用 32 KiB 栈。执行内存占用较高的操作后，可在实板调用 `wallet_worker_stack_free()` 检查加密任务的栈余量。

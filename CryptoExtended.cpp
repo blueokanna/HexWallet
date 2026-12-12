@@ -716,16 +716,17 @@ namespace hexwallet
     const size_t hrp_size = strlen(hrp);
     uint8_t versioned[64];
     versioned[0] = version;
-    if (payload_size + 1 > sizeof(versioned))
+    if (payload_size >= sizeof(versioned))
       return false;
     memcpy(versioned + 1, payload, payload_size);
     uint8_t data[256];
     const size_t data_size = convert_8to5(versioned, payload_size + 1, data);
-    if (hrp_size == 0 || out_size < hrp_size + 1 + data_size + 8 + 1)
+    uint8_t poly_input[512];
+    if (hrp_size == 0 || hrp_size > sizeof(poly_input) - 1 - data_size - 8 ||
+        out_size < hrp_size + 1 + data_size + 8 + 1)
     {
       return false;
     }
-    uint8_t poly_input[512];
     size_t poly_size = 0;
     for (size_t index = 0; index < hrp_size; ++index)
     {

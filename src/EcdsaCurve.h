@@ -531,8 +531,7 @@ inline Point point_add(const Point &p, const Point &q, const Curve &curve) {
   return Point{x3, y3, z3};
 }
 
-// Double-and-add-always over 256 bits; both branches perform the same work,
-// so a secret scalar does not steer the instruction stream.
+// Scan all 256 bits. The point and field operations have data-dependent paths.
 inline Point point_mul(const Num &scalar, const Point &base,
                        const Curve &curve) {
   Point accumulator = {};
@@ -542,6 +541,25 @@ inline Point point_mul(const Num &scalar, const Point &base,
     accumulator = bit_at(scalar, bit) ? sum : accumulator;
   }
   return accumulator;
+}
+
+// Shamir's trick for verification: compute a*G + b*Q with one doubling per bit.
+// The table index depends on public verification scalars. Keep signing nonces
+// and private-key derivation on the separate point_mul path.
+inline Point verification_sum(const Num &a, const Num &b, const Point &q,
+                              const Curve &curve) {
+  const Point g = generator(curve);
+  const Point both = point_add(g, q, curve);
+  const Point *const addends[] = {nullptr, &g, &q, &both};
+  Point result{};
+  for (size_t bit = kBytes * 8; bit-- > 0;) {
+    result = point_double(result, curve);
+    const unsigned index = static_cast<unsigned>(bit_at(a, bit)) |
+                           (static_cast<unsigned>(bit_at(b, bit)) << 1);
+    if (index != 0)
+      result = point_add(result, *addends[index], curve);
+  }
+  return result;
 }
 
 inline bool point_to_affine(const Point &p, const Curve &curve, Num *x,
@@ -662,8 +680,7 @@ inline bool verify_rs(const EcdsaCurve curve_id, const uint8_t public_key[64],
   if (!point_on_curve(field_x, field_y, curve))
     return false;
   const Point public_point = Point{field_x, field_y, to_field(one(), curve)};
-  const Point sum = point_add(point_mul(u1, generator(curve), curve),
-                              point_mul(u2, public_point, curve), curve);
+  const Point sum = verification_sum(u1, u2, public_point, curve);
   Num x;
   Num y;
   if (!point_to_affine(sum, curve, &x, &y))
@@ -946,13 +963,16 @@ inline bool ecdsa_verify_der(EcdsaCurve curve_id, const uint8_t *public_key,
                              const uint8_t digest[kEcdsaDigestSize],
                              const uint8_t *der, size_t der_size) {
   using namespace ecdsa_detail;
-  uint8_t point[kEcdsaPointSize];
-  if (!ecdsa_parse_public_key(curve_id, public_key, public_key_size, point))
+  if (digest == nullptr)
     return false;
   Num r;
   Num s;
-  const bool parsed = decode_der(der, der_size, &r, &s);
-  const bool ok = parsed && verify_rs(curve_id, point, digest, r, s);
+  if (!decode_der(der, der_size, &r, &s))
+    return false;
+  uint8_t point[kEcdsaPointSize];
+  if (!ecdsa_parse_public_key(curve_id, public_key, public_key_size, point))
+    return false;
+  const bool ok = verify_rs(curve_id, point, digest, r, s);
   secure_zero(point, sizeof(point));
   return ok;
 }
@@ -1187,10 +1207,9 @@ namespace secp256k1_schnorr_detail {
 inline bool tagged_hash(const char *tag, const uint8_t *data, size_t size,
                         uint8_t out[32]) {
   uint8_t prefix[64];
-  if (tag == nullptr ||
+  if (tag == nullptr || out == nullptr || size > 96 || (size != 0 && data == nullptr) ||
       !crypto_sha256(reinterpret_cast<const uint8_t *>(tag), strlen(tag),
-                     prefix) ||
-      size > 96) {
+                     prefix)) {
     secure_zero(prefix, sizeof(prefix));
     return false;
   }
@@ -1206,14 +1225,12 @@ inline bool tagged_hash(const char *tag, const uint8_t *data, size_t size,
   return ok;
 }
 
-inline bool reduce_hash(const uint8_t hash[32],
+inline void reduce_hash(const uint8_t hash[32],
                         const ecdsa_detail::Curve &curve,
                         ecdsa_detail::Num *out) {
   using namespace ecdsa_detail;
-  Num value;
-  parse_num(hash, &value);
-  *out = reduce_scalar(value, curve);
-  return true;
+  parse_num(hash, out);
+  *out = reduce_scalar(*out, curve);
 }
 
 inline ecdsa_detail::Num scalar_mul_plain(const ecdsa_detail::Num &a,
@@ -1257,50 +1274,48 @@ inline bool ecdsa_bip340_sign(EcdsaCurve curve_id,
   }
   memset(out_signature, 0, 64);
   const Curve &curve = secp256k1_curve();
-  Num d0;
-  parse_num(private_key, &d0);
-  if (is_zero(d0) || compare(d0, curve.order) >= 0)
+  struct SigningSecrets {
+    Num d, k;
+    uint8_t hash[32];
+    uint8_t nonce_input[96];
+  };
+  SensitiveValue<SigningSecrets> secrets;
+  auto &work = secrets.get();
+  parse_num(private_key, &work.d);
+  if (is_zero(work.d) || compare(work.d, curve.order) >= 0)
     return false;
   Num px;
   Num py;
-  if (!point_to_affine(point_mul(d0, generator(curve), curve), curve, &px, &py))
+  if (!point_to_affine(point_mul(work.d, generator(curve), curve), curve, &px, &py))
     return false;
   // P must have an even Y; if it does not, the signer works with n - d0, whose
   // point is -P and whose Y is therefore even.
-  const Num d = (py.v[0] & 1u) != 0 ? scalar_sub(zero(), d0, curve) : d0;
+  if ((py.v[0] & 1u) != 0)
+    work.d = scalar_sub(zero(), work.d, curve);
   uint8_t px_bytes[32];
   write_num(px, px_bytes);
 
   // t = d XOR tagged_hash("BIP0340/aux", aux)
-  uint8_t aux_hash[32];
-  if (!tagged_hash("BIP0340/aux", aux_rand, 32, aux_hash))
+  if (!tagged_hash("BIP0340/aux", aux_rand, 32, work.hash))
     return false;
-  uint8_t d_bytes[32];
-  write_num(d, d_bytes);
+  write_num(work.d, work.nonce_input);
   for (size_t index = 0; index < 32; ++index)
-    d_bytes[index] = static_cast<uint8_t>(d_bytes[index] ^ aux_hash[index]);
+    work.nonce_input[index] ^= work.hash[index];
 
   // k' = int(tagged_hash("BIP0340/nonce", t || P.x || m)) mod n
-  uint8_t nonce_input[96];
-  memcpy(nonce_input, d_bytes, 32);
-  memcpy(nonce_input + 32, px_bytes, 32);
-  memcpy(nonce_input + 64, message, 32);
-  secure_zero(d_bytes, sizeof(d_bytes));
-  uint8_t nonce_hash[32];
-  bool ok = tagged_hash("BIP0340/nonce", nonce_input, sizeof(nonce_input),
-                        nonce_hash);
-  secure_zero(nonce_input, sizeof(nonce_input));
-  if (!ok)
+  memcpy(work.nonce_input + 32, px_bytes, 32);
+  memcpy(work.nonce_input + 64, message, 32);
+  if (!tagged_hash("BIP0340/nonce", work.nonce_input, sizeof(work.nonce_input), work.hash))
     return false;
-  Num k0;
-  reduce_hash(nonce_hash, curve, &k0);
-  if (is_zero(k0))
+  reduce_hash(work.hash, curve, &work.k);
+  if (is_zero(work.k))
     return false;
   Num rx;
   Num ry;
-  if (!point_to_affine(point_mul(k0, generator(curve), curve), curve, &rx, &ry))
+  if (!point_to_affine(point_mul(work.k, generator(curve), curve), curve, &rx, &ry))
     return false;
-  const Num k = (ry.v[0] & 1u) != 0 ? scalar_sub(zero(), k0, curve) : k0;
+  if ((ry.v[0] & 1u) != 0)
+    work.k = scalar_sub(zero(), work.k, curve);
 
   // e = int(tagged_hash("BIP0340/challenge", R.x || P.x || m)) mod n
   uint8_t challenge_input[96];
@@ -1308,15 +1323,15 @@ inline bool ecdsa_bip340_sign(EcdsaCurve curve_id,
   memcpy(challenge_input + 32, px_bytes, 32);
   memcpy(challenge_input + 64, message, 32);
   uint8_t challenge_hash[32];
-  ok = tagged_hash("BIP0340/challenge", challenge_input,
-                   sizeof(challenge_input), challenge_hash);
+  const bool ok = tagged_hash("BIP0340/challenge", challenge_input,
+                              sizeof(challenge_input), challenge_hash);
   secure_zero(challenge_input, sizeof(challenge_input));
   if (!ok)
     return false;
   Num e;
   reduce_hash(challenge_hash, curve, &e);
 
-  const Num s = scalar_add(k, scalar_mul_plain(e, d, curve), curve);
+  const Num s = scalar_add(work.k, scalar_mul_plain(e, work.d, curve), curve);
   write_num(rx, out_signature);
   write_num(s, out_signature + 32);
   if (!ecdsa_bip340_verify(EcdsaCurve::Secp256k1, px_bytes, message,
@@ -1373,8 +1388,7 @@ inline bool ecdsa_bip340_verify(EcdsaCurve curve_id,
   Num e;
   reduce_hash(challenge_hash, curve, &e);
   const Num negated_e = scalar_sub(zero(), e, curve);
-  const Point sum = point_add(point_mul(s, generator(curve), curve),
-                              point_mul(negated_e, public_point, curve), curve);
+  const Point sum = verification_sum(s, negated_e, public_point, curve);
   Num result_x;
   Num result_y;
   if (!point_to_affine(sum, curve, &result_x, &result_y))
@@ -1446,6 +1460,15 @@ inline bool run_ecdsa_curve_self_tests() {
     Num negated_y;
     sub_raw(curve.prime, curve.gy, &negated_y);
     passed = passed && compare(y, negated_y) == 0;
+    const Point g = generator(curve);
+    const Point minus_g{g.x, to_field(negated_y, curve), g.z};
+    passed = passed && point_is_infinity(verification_sum(zero(), zero(), g, curve)) &&
+             point_is_infinity(verification_sum(one(), one(), minus_g, curve)) &&
+             point_is_infinity(verification_sum(order_minus_one, one(), g, curve)) &&
+             point_to_affine(verification_sum(zero(), one(), minus_g, curve), curve, &x, &y) &&
+             compare(x, curve.gx) == 0 && compare(y, negated_y) == 0 &&
+             point_to_affine(verification_sum(one(), zero(), minus_g, curve), curve, &x, &y) &&
+             compare(x, curve.gx) == 0 && compare(y, curve.gy) == 0;
     Num ignored_x;
     Num ignored_y;
     passed = passed && !point_to_affine(Point{}, curve, &ignored_x, &ignored_y);
@@ -1552,6 +1575,9 @@ inline bool run_ecdsa_curve_self_tests() {
       passed && ecdsa_verify_der(EcdsaCurve::Secp256k1, kGroestlPublicKey,
                                  sizeof(kGroestlPublicKey), kGroestlDigest,
                                  kGroestlSignature, sizeof(kGroestlSignature));
+  passed = passed && !ecdsa_verify_der(EcdsaCurve::Secp256k1, kGroestlPublicKey,
+                                       sizeof(kGroestlPublicKey), nullptr,
+                                       kGroestlSignature, sizeof(kGroestlSignature));
   // The double-SHA256 of the same digest is not what that chain signs, so the
   // same signature must fail against it. This is the assumption the previous
   // round got wrong.

@@ -2,7 +2,7 @@
 
 [English](README.md) · [使用文档](wiki/Home-zh.md) · [验证记录](wiki/validation.md) · [四张原图逐项核对](wiki/Capability-Review-zh.md)
 
-HexWallet 是面向 ESP32-P4 和 ESP32-S3 的离线交易审阅固件。手机提交未签名交易，固件按网络解析收款人、金额和费用，在设备上展示可核对的字段，并将用户的本地确认绑定到当次请求。手机取得签名结果后，向所选网络的节点提交交易。
+HexWallet 是面向 ESP32-P4 和 ESP32-S3 的离线交易审阅固件。固件解析未签名请求，在设备上显示网络、收款人、金额和费用，并将本地批准绑定到当次请求。手机负责访问节点和广播交易。
 
 **7 号板当前提供诊断固件。** 生产钱包会话返回 `CustodyUnavailable`。仓库已实现 SE051C2HQ1 传输、SCP03 和部分 applet 命令。使用不可导出密钥的开卡、派生与交易签名仍需完成集成和实卡验收。已记录的交易签名来自主机上的公开测试凭据。[安全芯片](wiki/Secure-Element-zh.md) · [安全模型](wiki/Security-Model-zh.md)
 
@@ -11,51 +11,78 @@ HexWallet 是面向 ESP32-P4 和 ESP32-S3 的离线交易审阅固件。手机�
 | English | 简体中文 |
 | --- | --- |
 | ![7 号板英文主页](wiki/ui-gallery/en-home.png) | ![7 号板中文主页](wiki/ui-gallery/zh-home.png) |
+| ![EIP-1559 payment and gas ceiling](wiki/ui-gallery/en-review.png) | ![EIP-1559 付款和 Gas 费用上限](wiki/ui-gallery/zh-review.png) |
+| ![Phone pairing approval](wiki/ui-gallery/en-pairing-approve.png) | ![手机配对确认](wiki/ui-gallery/zh-pairing-approve.png) |
 
-[逐屏查看中英文界面](wiki/UI-Gallery.md) · [可筛选图库](wiki/ui-gallery/index.html) · [双语界面审计](wiki/UI-Audit-2026-11-24-zh.md) · [配对与钱包加固](wiki/Wallet-Hardening-2026-11-24.md)
+[逐屏查看中英文界面](wiki/UI-Gallery.md) · [可筛选图库](wiki/ui-gallery/index.html) · [显示测试](wiki/Testing-zh.md#显示与本地批准) · [2026-11-24 界面审计](wiki/UI-Audit-2026-11-24-zh.md)
 
-资产目录可在设置中切换列表、网格和圆角卡片。收款二维码固定在横屏左侧或竖屏上方，完整地址和派生路径可独立滚动。中英键盘支持实体键、触摸和离线拼音选字。
+**交易审阅**　上图中的以太坊转账显示链 ID 1、完整收款地址、转账金额 0.05 ETH 和最高 Gas 费 0.00042 ETH。小计 0.05042 ETH 仅包含这两项，部分网络还会收取其他费用。详情页列出发送地址、交易序号、Gas 上限及单价。
 
-主机测试覆盖 BIP39 英文、简体和繁体词表的全部五种长度，以及比特币 WIF、十六进制私钥和 BIP38 备份。BIP38 支持直接加密，并可解密直接加密或 EC 乘法生成的备份。本地 NFC 备份流程读取一条 NFC-A Type 4 标签上的 NDEF Text 记录，恢复手机监听后才将密钥文本交给地址核对流程。OV9281 与 U2 共用 GPIO10/11。USB SRAM 诊断读到了摄像头 ID，并完成过一次 T=1 接口复位。备份码界面已在主机解码灰度测试帧。外置 Flash 启动、实拍扫码、NFC 射频及 SE051 卡内托管仍待实机验收。[COM6 实测记录](wiki/validation.md#com6-bring-up)
+**本地批准**　上一个和下一个键逐行滚动，确定键逐页翻阅，到达末页后首先选中拒绝。批准手机交易或配对时，须切换至批准按钮并长按确定键 750 毫秒。返回键可直接拒绝。触摸屏采用相同的长按时长。配对时显示六位配对码和完整的 32 字节指纹。串口交易使用设备上显示的确认码。授权前，固件重新读取页面文字并核对原始审阅摘要。
 
-每幅画面保留 296 × 128 个像素，由主机运行固件的 LVGL 界面和面板打包代码生成。创建和恢复页面说明当前安全托管状态。公开的 ETH 付款示例展示滚动、拒绝和长按批准。ZXing 从面板像素读回收款地址。安装方向、刷新耗时、残影和电流仍待实物核验。[板卡与显示](wiki/Boards-and-Display-zh.md)
+**显示验证**　主机运行 LVGL 和面板打包代码，MSVC Release 与 Clang ASan/UBSan 两套构建生成的 132 帧中英文画面逐字节一致，分辨率为 296 × 128。滚动地址和派生路径时，二维码位置固定，ZXing 能从各滚动位置读回正确地址。安装方向、刷新耗时、残影和功耗仍待实测。[板卡与显示](wiki/Boards-and-Display-zh.md)
 
 | 部件 | 7 号板配置 |
 | --- | --- |
-| 处理器与屏幕 | ESP32-P4 post-v3，2.9 寸 SSD1680 黑白墨水屏，四枚应用按键 |
-| 外设 | SE051C2HQ1 通过 I²C 连接。屏幕与 PN7161 共用 GPIO7/8/9，片选分别为 GPIO16、GPIO13 |
+| 处理器与屏幕 | ESP32-P4 post-v3、2.9 英寸墨水屏、四枚应用按键。默认屏幕配置为 SSD1680，COM6 实测板使用 E029A01N16C355 |
+| 外设 | SE051C2HQ1 通过 I²C 连接。屏幕与 PN7161 共用 SPI 时钟和数据线 GPIO7/8，片选分别为 GPIO16、GPIO13。GPIO9 仅连接 PN7161 的 MISO |
 | Flash | 支持 8 MiB 或 32 MiB 外置 NOR，两种布局均含双 OTA 槽。原工程 U7 预留 8 MiB，构建时按实装容量选择 |
 | 资产登记 | 内置 80 条代币记录，应用最多另存 64 条用户声明的记录 |
 
+主机测试覆盖 BIP39 英文、简体和繁体词表的全部五种长度，比特币 WIF 和十六进制私钥，以及 BIP38 直接加密和两种备份格式的恢复。NFC 测试模拟 NFC-A Type 4 标签，摄像头测试使用灰度图像。
+
+**硬件记录**　2026-11-24，COM6 实测板经 USB 辅助初始化供电后从 8 MiB NOR 启动。屏幕 RESET 驱低后仍读高。SRAM 诊断读出 OV9281 传感器 ID，T=1 接口曾复位成功，也出现过应答异常。独立冷启动、实屏刷新、实拍扫码和 NFC 射频仍待验收。[COM6 实测记录](wiki/validation.md#com6-bring-up)
+
 ## 构建与验证
 
-安装 Arduino CLI 和 Python 3，在仓库根目录准备 LVGL 并构建 P4 固件。脚本校验开发板核心版本、芯片修订、分区表及出厂镜像的精确长度。
+安装 Git、Arduino CLI 和 Python 3 后，在仓库根目录通过 PowerShell 执行以下命令。构建使用独立的 Arduino 数据目录，并应用仓库内的 LVGL 补丁。
 
 ```powershell
+$env:ARDUINO_DIRECTORIES_DATA = Join-Path $PWD 'build/arduino-data'
+$env:ARDUINO_BOARD_MANAGER_ADDITIONAL_URLS = 'https://espressif.github.io/arduino-esp32/package_esp32_index.json'
+arduino-cli core update-index
 arduino-cli core install esp32:esp32@3.3.13
-git clone --depth 1 --branch v9.5.0 https://github.com/lvgl/lvgl.git "$HOME/Arduino/libraries/lvgl"
-./tools/prepare_lvgl.ps1 -Directory "$HOME/Arduino/libraries/lvgl"
-./tools/build_p4_board.ps1
+git clone --depth 1 --branch v9.5.0 https://github.com/lvgl/lvgl.git build/lvgl
+$env:HEXWALLET_LVGL_DIR = (Resolve-Path build/lvgl).Path
+./tools/prepare_lvgl.ps1 -Directory $env:HEXWALLET_LVGL_DIR
+./tools/build_p4_board.ps1 -Lvgl $env:HEXWALLET_LVGL_DIR -FlashSizeMiB 32
 ```
 
-默认输出目录为 `build/hexwallet-p4-v3`。8,388,608 字节的合并镜像适用于空板。已有凭据的设备须按组件迁移，保留 NVS 和密钥分区。其余 S3/P4 配置使用 Arduino-ESP32 3.3.10。rev A 板的 UART 接线见板卡文档。[构建与刷写](wiki/Build-and-Flash-zh.md) · [引脚说明](wiki/Boards-and-Display-zh.md)
+8 MiB NOR 使用 `-FlashSizeMiB 8`，COM6 实测板另需 `-UsbSerialJtag -E029A01N16C355`。脚本在 `build/` 下按配置分目录输出。两种布局的空板出厂镜像均为 8,388,608 字节。脚本校验芯片修订、Flash 容量、分区表、组件偏移及嵌入的 ELF 摘要。已有凭据的设备须按组件升级，保留 NVS 和密钥分区。[构建与刷写](wiki/Build-and-Flash-zh.md) · [引脚说明](wiki/Boards-and-Display-zh.md)
+
+## 验证范围
 
 | 范围 | 已记录的验证结果 |
 | --- | --- |
-| 钱包目录 | 214 个条目，其中 212 个声明交易审阅和签名能力。Hive 提供账户密钥签名。RyoCurrency 和 Zano 开放收款地址 |
-| Bitcoin 及分叉 | 支持 PSBT v0/v2。当前主机审计通过 172 项。106 个配置的付款进入兼容节点区块，7 种货币的原生节点共确认 16 笔付款 |
+| 钱包目录 | 214 个条目中有 211 个通过协议层收款准入检查。Hive、Ryo 和 Zano 禁止收款。实际收款还需有效的安全托管会话 |
+| 签名验证 | 固件在 secp256k1 和 P-256 上通过 1,435 组适用的 Wycheproof ECDSA 用例，另通过全部 15 组消息长度为 32 字节的 BIP 340 官方向量。[向量与范围](wiki/Testing-zh.md#交易审阅与签名验证) |
+| 付款审阅 | XRP 和原生 ALGO 转账合计包含手续费。TRON 展示完整交易 ID，区分链上结算费用与能量费用上限。Kaspa 的 P2SH 与 P2PK 混合输出付款通过收款地址、金额、费用、交易编码及 Schnorr 验签检查 |
+| Bitcoin 及分叉 | 通过 172 项 PSBT v0/v2 检查和 13 项 Taproot 检查。106 个配置的付款进入兼容节点区块，7 种货币的原生节点共确认 16 笔付款 |
 | EVM | 62 个网络配置的 82 笔原生币转账与 ethers 签名一致。Chromium 中的 DApp 通过 EIP-6963 发现钱包并提交 ETH 转账、Lido 质押、Uniswap V2 兑换和 ERC-721 转账，四笔均在 Ethereum 本地分叉执行成功 |
 | Solana、Aptos 与 Cosmos | LiteSVM 执行 8 笔交易。Aptos 私有验证节点确认一笔付款。6 个 Cosmos 网络的 24 笔双收款人交易与 CosmJS 逐字节一致 |
 | Zcash 与 ZERO | 原生 regtest 节点分别确认 ZEC NU7 v5/ZIP-244 和 ZERO v4/ZIP-243 透明付款，包含双输入交易 |
-| Ryo 付款 | 手机侧构建器使用已解锁的资金输出和 25 成员环。主机固件模拟面板批准后，官方 `ryod` 在隔离分叉的高度 133、134 分别确认单输入和双输入付款。收款方扫出两笔金额和 payment ID。实卡签名与实物面板批准待验收。[交易与区块](wiki/validation.md) |
-| Zano | 手机端验证了两笔已有的主网 v4 付款，并构建了两笔新的原生资产付款及全部证明。主机固件经模拟按键批准后签名，隔离测试链在高度 39、40 确认。上游 `simplewallet` 使用只读钱包独立扫出两笔金额和 payment ID。发布目录开放地址，卡内签名与 GGXXG 质押待验收。[交易回执](wiki/validation.md) |
+| Ryo 与 Zano | 模拟批准并在主机签名后，`ryod` 在隔离分叉的高度 133、134 确认两笔付款，Zano 测试链在高度 39、40 确认两笔付款。收款钱包均读出金额和付款 ID。[交易回执](wiki/validation.md) |
 
 逐链记录列出验证器、网络、交易类型及结果。实卡托管、从设备确认到手机广播的实物验收，以及独立第三方安全审计仍待完成。[逐链能力表](wiki/Supported-Chains-zh.md) · [节点回执与验证记录](wiki/validation.md)
 
+### 主机检查
+
+Windows 主机需安装 Visual Studio C++ 生成工具、CMake 和 Node.js 22.12 或更高版本。在同一 PowerShell 会话中继续执行以下命令。固定版本的 Mbed TLS 只需克隆一次。
+
 ```powershell
+$env:ESP32_CORE_VERSION = '3.3.13'
+$env:HEXWALLET_ESP32_LIBS = Join-Path $env:ARDUINO_DIRECTORIES_DATA 'packages/esp32/tools/esp32-libs/3.3.13'
+$env:HEXWALLET_ESP32_CORE = Join-Path $env:ARDUINO_DIRECTORIES_DATA 'packages/esp32/hardware/esp32/3.3.13'
+git clone --depth 1 --branch mbedtls-3.6.5 --recurse-submodules --shallow-submodules https://github.com/Mbed-TLS/mbedtls.git build/chain-mbedtls
+python -m pip install -r tests/host/reference-requirements.txt
+npm ci --prefix tools --ignore-scripts
+npm ci --prefix tests/host/protocol-oracles --ignore-scripts
+$env:NODE_PATH = (Resolve-Path tests/host/protocol-oracles/node_modules).Path
 ./tests/host/build.ps1
-./tests/host/psbt_audit/run.ps1
 ./tests/host/build_chain_native.ps1
+node tests/host/protocol_sdk_check.cjs build/chain-native/Release/chain_probe.exe
+./tests/host/psbt_audit/run.ps1
+./tests/host/taproot_audit/run.ps1
 ./tests/host/ui_check.ps1
 ```
 

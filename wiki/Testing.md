@@ -2,8 +2,7 @@
 
 [中文](Testing-zh) · [Home](Home)
 
-There is one rule behind this page: a claim without a test that can fail is not a claim. Everything
-below runs locally, and the same commands run in CI.
+Run the commands from the repository root. Follow the [Windows build instructions](https://github.com/blueokanna/HexWallet#host-checks) for the Arduino core, LVGL, Mbed TLS and SDK dependencies. Host signers use public test credentials. Board 7 still returns `CustodyUnavailable` for production wallet sessions. Physical display timing, trusted camera capture, first pairing and non-exportable SE051 signing require separate hardware acceptance.
 
 ## The main host suite
 
@@ -35,29 +34,101 @@ The suite also builds `link_pipe.exe` (phone-link harness), `nfc_port_test.exe`,
 `worker_execution_test.exe`, `catalog_dump.exe` and the per-chain probes. A failure exits non-zero
 and names the check.
 
-| Suite | Proves |
+| Suite | Coverage |
 | --- | --- |
 | `build_clang_ubsan.ps1` | the same sources build under clang with UBSan; undefined behaviour in the exercised paths is reported |
-| `build_chain_native.ps1` | the chain code links against a real mbedTLS 3.6.5, not the host shim |
-| `device_compile_check.ps1` | every pure-C++ firmware file compiles for Xtensa (S3) and, with `-Target esp32p4`, for RISC-V; `-StackBudget 5120` also fails when a frame that runs on the 32 KB Arduino loop task grows past one sixth of that stack, and the production CLI object is checked for any reference to the self-test suites (that reference is what used to keep 546 KB of test scratch in `.bss`) |
+| `build_chain_native.ps1` | Firmware signing and production custody policy with Mbed TLS 3.6.5 |
+| `device_compile_check.ps1` | Xtensa or P4 RISC-V compilation and production CLI references to self-tests. `-Target esp32p4 -StackBudget 5120` limits each measured loop-task frame to 5,120 bytes. Runtime stack usage requires a separate measurement. |
 | `p4_runtime_compile_check.ps1` | the worker and signing orchestration compile for the P4 |
 | `board_port_compile_check.ps1` | `WalletBoardPort.cpp` + `WalletUi.cpp` compile for every board profile against real LVGL 9.5 headers |
 | `epd_driver_compile_check.ps1` | the GxEPD2 path compiles against the pinned commit |
 | `se051_port_check.ps1` (+ `-Device`) | SE051 transport fault behaviour, then the real P4/Arduino headers |
-| `ui_check.ps1` | LVGL object lifetime, review rendering and mascot regressions |
+| `ui_check.ps1` | LVGL object lifetime, review digests, local approval, bilingual rendering and simulated board I/O |
 | `qr_cross_check.ps1` | all version/level/mask matrices match nayuki/QR-Code-generator |
 | `evm_access_list_check.ps1` | EIP-2930 vectors produced independently |
-| `policy_check.ps1` | 已撤回资产 exclusion, withdrawn-chain pins, mining resolution, no network stack, custody refusal, unbounded-copy baseline |
+| `policy_check.ps1` | Retired identities, mining resolution, network stack exclusion, custody refusal and limits on unbounded string copies |
 | `admission=` in the host suite | no refused identity (`WalletAdmission.cpp`) resolves to a network profile or a catalog entry; runs on the device boot self-test too |
 | `policy_check_test.ps1` | the policy checker itself fails when it should |
 | `tests/host/auth` (CMake) | TOTP, transport matrix and local approval |
+| `cli_auth_storage` in `build_chain_native.ps1` | Firmware CLI handlers with simulated NVS and board I/O. Covers reauthentication, replaced and replayed proofs, expiry at timer rollover, approval after timeout and storage faults |
 | `mining_catalog_test.py` | pinned MiningPoolStats identities |
 | `generate_mining_catalog.py --check` | the committed tables and report match the generator |
 | `native_coverage.ps1` | regenerates the capability matrix from the compiled objects |
 
+## Transaction review and signatures
+
+`build_chain_native.ps1` checks the Mbed TLS revision in `build/chain-mbedtls` and the SHA-256 of the [official BIP 340 CSV](https://github.com/bitcoin/bips/blob/master/bip-0340/test-vectors.csv). All 15 verification results for 32-byte messages match vectors 0–14. Vectors 15–18 use other message lengths outside this API. The curve tests cover zero scalars, inverse points and the point at infinity on secp256k1 and P-256.
+
+The [Wycheproof](https://github.com/C2SP/wycheproof/tree/c0cfeee0654850a5f407628a00381e6e685227cd/testvectors_v1) suite covers ECDSA with SHA-256 on both curves. Run it after building the native probe. Fetch the pinned revision once. The script reads the four Git blobs directly and checks their SHA-256 hashes.
+
+```powershell
+git init build/wycheproof-source
+git -C build/wycheproof-source fetch --depth 1 https://github.com/C2SP/wycheproof.git c0cfeee0654850a5f407628a00381e6e685227cd
+python tests/host/ecdsa_wycheproof.py
+```
+
+All 1,474 cases matched the expected result with both compressed and uncompressed SEC1 keys. The firmware verified 960 DER cases and 475 fixed-length IEEE P1363 cases. The probe rejected the remaining 39 P1363 records at the length check before calling the 64-byte API.
+
+The native probe checks whether modified reviews can still produce signatures. It covers 22 XRP and 29 Kaspa mutations, malformed lengths, short buffers, and Cosmos and CryptoNote review consistency. The [Kaspa reference test](https://github.com/blueokanna/HexWallet/blob/main/tests/fixtures/kaspa/README.md) compares four Protobuf encodings, 72 signature hashes, IDs and masses. A mixed P2SH/P2PK payment also checks the displayed recipients, fee, signed bytes and Schnorr signature. The production policy test admits 211 of 214 catalog entries for receiving at the protocol layer and excludes Hive, Ryo and Zano. Custody is a separate requirement.
+
+After `build.ps1` and `build_chain_native.ps1`, run the following with the locked dependencies in `tools` and `tests/host/protocol-oracles`.
+
+```powershell
+$env:NODE_PATH = (Resolve-Path tests/host/protocol-oracles/node_modules).Path
+node tests/host/protocol_sdk_check.cjs build/chain-native/Release/chain_probe.exe
+./tests/host/evm_access_list_check.ps1
+./tests/host/psbt_audit/run.ps1
+./tests/host/taproot_audit/run.ps1
+```
+
+The protocol tests simulate phone requests and panel decisions. They compare 82 native transfers across 62 EVM networks with ethers and check a separate EIP-1559 fixture used by the UI. The access-list suite runs 502 checks.
+
+| Network | Independent checks |
+| --- | --- |
+| TRON | Native, TRC-10 and TRC-20 amounts, fee labels, full transaction IDs and recoverable signatures |
+| XRP | Canonical Payment bytes, both addresses, amount plus fee and low-S DER signatures for absent, zero and nonzero destination tags |
+| Algorand, NEAR, Tezos and Stellar | Signed envelopes and Ed25519 signatures verified with Web Crypto over independently constructed signing inputs |
+| Solana and Cosmos | Solana SDK and CosmJS transaction bytes, with simulated RPC checks for selected operations |
+
+For a host timing comparison, run `./tests/host/verification_bench.ps1 -Baseline b930622 -Rounds 7` with that commit available locally. The two builds vary only `src/EcdsaCurve.h`. The script checks input hashes, alternates execution order and measures 96 verifications per algorithm per round. Timing excludes key derivation, signing and negative controls. ESP32-P4 timing requires a board measurement.
+
+`build/verification-bench/results.csv` records each round's mean time per verification. `summary.json` in the same directory records the median, range and median absolute deviation across rounds in microseconds, along with the CPU, compiler, source revisions and input hashes.
+
+The 2026-12-12 host run used an Intel Core i7-11850H, MSVC 19.52.37029 `/O2` and Mbed TLS 3.6.5. It compared header blobs `b1b7464` and `bd3a50f` over seven rounds. CPU load was 79% before the run and 57% afterwards. Values below give the median and median absolute deviation of the seven means. They describe this host workload only.
+
+| Verification | Baseline (µs) | Updated (µs) | Median time reduction |
+| --- | ---: | ---: | ---: |
+| ECDSA secp256k1 | 1,794.6 ± 100.4 | 894.5 ± 89.4 | 50.16% |
+| ECDSA P-256 | 1,854.2 ± 74.8 | 916.2 ± 89.7 | 50.59% |
+| BIP 340 | 1,719.9 ± 41.0 | 851.6 ± 29.1 | 50.49% |
+
+## Display and local approval
+
+`ui_check.ps1` uses patched LVGL 9.5.0, firmware `TrustAnchor.cpp` and Mbed TLS 3.6.5. The harness supplies deterministic test entropy and simulated display readiness. It traverses the LVGL labels in order and checks the review digest and visible code. Tests cover paging, initial Reject focus, the 750 ms hold on one input device, display readiness and single-use authorization.
+
+The tests change an amount, hide a recipient and replace the seal code directly on an existing page. Each attempt fails authorization. Restoring the amount or recipient after the failed attempt leaves the seal unusable. A separate test replaces one fingerprint digit after the hold and before the pairing callback. The callback receives a rejection.
+
+MSVC Release and Clang 22 ASan/UBSan each passed 12/12 tests. The 132 panel frames matched byte for byte across 66 states in both languages. ZXing decoded the expected receive address at three scroll positions per language. To repeat the comparison, prepare the [font source](https://github.com/blueokanna/HexWallet/blob/main/assets/fonts/README.md), set `HEXWALLET_LVGL_DIR` and use an x64 Visual Studio developer shell with Ninja and clang-cl on `PATH`.
+
+```powershell
+./tests/host/ui_check.ps1
+$rt = Join-Path ((clang-cl --print-resource-dir).Trim()) 'lib/windows'
+$env:LIB = "$rt;$env:LIB"
+$env:PATH = "$rt;$env:PATH"
+$san = '-fsanitize=address,undefined -fno-sanitize-recover=all'
+cmake -S tests/host/ui -B build/ui-sanitized22 -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo `
+  -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl "-DLVGL_SOURCE_DIR=$env:HEXWALLET_LVGL_DIR" `
+  "-DCMAKE_C_FLAGS=$san" "-DCMAKE_CXX_FLAGS=$san" `
+  '-DCMAKE_EXE_LINKER_FLAGS=clang_rt.asan_dynamic-x86_64.lib /wholearchive:clang_rt.asan_dynamic_runtime_thunk-x86_64.lib'
+cmake --build build/ui-sanitized22 --parallel 4
+ctest --test-dir build/ui-sanitized22 --output-on-failure
+python -m pip install Pillow==12.3.0 zxing-cpp==2.3.0
+python tests/host/ui/export_panel.py build/ui-test/panel-frames build/gallery --compare build/ui-sanitized22/panel-frames
+```
+
 ## Independent audit harnesses
 
-These compare the firmware against something that is not the firmware:
+PSBT and Taproot share the firmware source list in `tests/host/bitcoin_audit.cmake`. The runners record hashes of the selected source and build files before and after execution and reject changes during a run. The latest runs passed 172 PSBT checks and 13 Taproot checks. Results and hashes are under `build/psbt-audit` and `build/taproot-audit`.
 
 | Harness | Oracle |
 | --- | --- |

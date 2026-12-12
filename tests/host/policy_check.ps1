@@ -235,7 +235,6 @@ $stringCopyBaseline = @{
   'HederaTransaction.cpp' = 2     # fixed key alias
   'HiveTransaction.cpp' = 4       # strlen-checked, or a literal
   'IcpTransaction.cpp' = 1        # "ICP"
-  'KaspaTransaction.cpp' = 1      # self-test corrupting a fixed local copy
   'NearTransaction.cpp' = 1       # "ed25519:" prefix
   'SiaTransaction.cpp' = 1        # "SC"
   'StellarTransaction.cpp' = 2    # "NONE" / "XLM"

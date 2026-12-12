@@ -191,6 +191,7 @@ bool wallet_signing_tick(uint32_t now_ms);
 void wallet_signing_clear();
 bool wallet_signing_active();
 // Serial confirmation uses the same transaction fields as the phone review.
+bool wallet_show_code_review(const KaspaTransaction &request, const char *approval_code);
 bool wallet_show_code_review(const ChainTransaction &request, const char *approval_code);
 bool wallet_show_code_review(const ZcashSigningRequest &request, const char *approval_code);
 const WalletSigningSession *wallet_signing_session();

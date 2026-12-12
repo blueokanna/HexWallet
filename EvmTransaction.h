@@ -104,6 +104,7 @@ namespace hexwallet
                                            uint32_t address_index, EvmSigningRequest *out);
   const char *evm_operation_text(const EvmSigningRequest &request);
   bool evm_review_amount(const EvmSigningRequest &request, const char *asset, char *out, size_t capacity);
+  bool evm_review_native_total(const EvmSigningRequest &request, char *out, size_t capacity);
   EvmTransactionError evm_sign_transaction(const EvmSigningRequest &request,
                                            const HdPrivateNode &master,
                                            uint8_t *out_transaction,

@@ -154,13 +154,15 @@ namespace hexwallet
       const uint8_t signature_scripts[kKaspaMaxInputs][kKaspaSignatureSize],
       uint8_t *out_transaction, size_t *in_out_size);
 
-  // Parse a Kaspa address (bech32 with the Kaspa 5-byte checksum) into a
-  // script public key. cashaddr_prefix selects the network prefix, e.g. "kaspa".
+  // Both supported script classes use script version 0. Their address version
+  // bytes (0 and 8) are only part of the checksummed address encoding.
+  enum class KaspaScriptType : uint8_t { Unsupported, P2pk, P2sh };
+  KaspaScriptType kaspa_script_type(uint16_t script_version, const uint8_t *script, uint8_t size);
   KaspaError kaspa_script_from_address(const char *prefix, const char *address,
-                                       uint16_t *out_version, uint8_t *out_script,
+                                       uint16_t *out_script_version, uint8_t *out_script,
                                        uint8_t *out_script_size);
   // Render a script public key back as a Kaspa address.
-  KaspaError kaspa_address_from_script(const char *prefix, uint16_t version,
+  KaspaError kaspa_address_from_script(const char *prefix, uint16_t script_version,
                                        const uint8_t *script, uint8_t script_size,
                                        char *out, size_t out_size);
 

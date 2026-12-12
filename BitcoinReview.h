@@ -31,6 +31,7 @@ inline bool bitcoin_prepare_review(const BitcoinSigningRequest &request,
   if (!strcmp(network->id, "prl")) fee_unit = "grain";
   if (!strcmp(network->id, "doge")) fee_unit = "koinu";
   WalletUiTransactionReview review = {};
+  review.use_satoshi_units = fee_unit == nullptr;
   review.network = network->id;
   review.output_count = request.output_count;
   review.fee = request.fee;

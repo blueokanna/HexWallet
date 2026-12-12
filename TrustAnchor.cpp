@@ -316,17 +316,6 @@ bool review_seal_authorize(ReviewSeal *seal, const char *const *lines,
   return true;
 }
 
-bool review_seal_authorize_rendered(ReviewSeal *seal, uint32_t now_ms) {
-  if (seal == nullptr || !seal->built || !seal->displayed || seal->consumed)
-    return false;
-  if (static_cast<int32_t>(now_ms - seal->expires_ms) >= 0) {
-    seal->consumed = true;
-    return false;
-  }
-  seal->consumed = true;
-  return true;
-}
-
 void review_seal_code(const ReviewSeal &seal, char out[9]) {
   static const char kHex[] = "0123456789ABCDEF";
   for (size_t index = 0; index < 4; ++index) {
@@ -413,22 +402,6 @@ bool run_trust_anchor_self_tests() {
   passed = !review_seal_authorize(&swapped, lines_b, 3, 1200) && passed;
   passed = !review_seal_authorize(&swapped, same, 3, 1200) && passed;
 
-  // The rendered-text variant enforces the same clock and single-use rules.
-  ReviewSeal rendered = {};
-  passed =
-      review_seal_build(&rendered, kNonce, lines_a, 3, 1000, 200) && passed;
-  passed =
-      !review_seal_authorize_rendered(&rendered, 1100) && passed; // not armed
-  review_seal_mark_displayed(&rendered);
-  passed = review_seal_authorize_rendered(&rendered, 1100) && passed;
-  passed =
-      !review_seal_authorize_rendered(&rendered, 1100) && passed; // used once
-  ReviewSeal stale = {};
-  passed = review_seal_build(&stale, kNonce, lines_a, 3, 1000, 100) && passed;
-  review_seal_mark_displayed(&stale);
-  passed = !review_seal_authorize_rendered(&stale, 1200) && passed;
-  passed = !review_seal_authorize_rendered(&stale, 1050) && passed; // burned
-
   // The short code is the first four digest bytes, so it changes with the seal.
   char code_a[9] = {};
   char code_b[9] = {};
@@ -446,7 +419,7 @@ bool run_trust_anchor_self_tests() {
   passed = !review_seal_build(&seal, kNonce, null_line, 2, 0, 0) && passed;
   review_seal_mark_displayed(&seal);
   passed = !seal.built && !seal.displayed && seal.consumed && passed;
-  passed = !review_seal_authorize_rendered(&seal, UINT32_MAX) && passed;
+  passed = !review_seal_authorize(&seal, same, 3, UINT32_MAX) && passed;
 
   // Full EVM access-list labels exceed the former 255-byte/1 KiB limits.
   // Exercise the last byte, truncation rejection, line count and total cap.

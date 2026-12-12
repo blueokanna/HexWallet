@@ -258,7 +258,8 @@ bool wallet_ui_review_authorize(const uint8_t expected[kReviewSealSize]) {
 void wallet_ui_show_transaction(const WalletUiTransactionReview &review) {
   review_visible = review.show_decision_buttons && review.output_count != 0;
   review_text.clear();
-  for (auto text : {review.network, review.fee_label, review.fee_text, review.total_text, review.note})
+  for (auto text : {review.network, review.fee_label, review.fee_text, review.total_label,
+                    review.total_text, review.details, review.note})
     if (text) review_text += std::string(text) + "\n";
   if (!review.fee_text) review_text += "fee=" + std::to_string(review.fee) + " sat\n";
   for (size_t i = 0; i < review.output_count; ++i) {
@@ -331,7 +332,14 @@ int phone_review(int argc, char **argv) {
   uint8_t kind;
   const auto *profile = find_network_profile(network.c_str());
   if (profile && profile->encoding == AddressEncoding::Evm) kind = kTxEvm;
-  else if (network == "sol") kind = 6;
+  else if (network == "trx") kind = kTxTron;
+  else if (network == "xrp") kind = kTxXrp;
+  else if (network == "algo") kind = kTxAlgorand;
+  else if (network == "kas") kind = kTxKaspa;
+  else if (network == "sol") kind = kTxSolana;
+  else if (network == "near") kind = kTxNear;
+  else if (network == "xtz") kind = kTxTezos;
+  else if (network == "xlm") kind = kTxStellar;
   else if (network == "zec" || network == "zer") kind = kTxZcash;
   else if (cosmos_chain_params(network.c_str())) kind = kTxCosmos;
   else if (find_network_signing_policy(network.c_str())) kind = kTxBitcoin;

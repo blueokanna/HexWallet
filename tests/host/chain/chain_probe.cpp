@@ -29,6 +29,7 @@
 #include "CryptoExtended.h"
 #include "QrlXmss.h"
 #include "StarknetTransaction.h"
+#include "src/EcdsaCurve.h"
 using namespace hexwallet;
 bool run_security_regressions();
 int privacy_probe(int argc, char **argv);
@@ -77,12 +78,55 @@ int link_pipe_main();
 int phone_pairing_ui_test();
 int phone_pairing_lifecycle_test();
 int key_backup_probe(int argc, char **argv);
+
+// One hex record per line: SEC1 key || SHA-256 digest || signature. Keep the
+// full DER input, including the oversized negative cases, for the firmware.
+static int ecdsa_vectors(const char *name, const char *format)
+{
+  EcdsaCurve curve;
+  if (!strcmp(name, "secp256k1")) curve = EcdsaCurve::Secp256k1;
+  else if (!strcmp(name, "secp256r1")) curve = EcdsaCurve::Secp256r1;
+  else return 2;
+  const bool raw = !strcmp(format, "p1363");
+  if (!raw && strcmp(format, "der")) return 2;
+  uint8_t record[8192];
+  char line[sizeof(record) * 2 + 3];
+  while (fgets(line, sizeof(line), stdin)) {
+    line[strcspn(line, "\r\n")] = '\0';
+    size_t size;
+    if (!chain_parse_hex(line, record, sizeof(record), &size) || !size) return 2;
+    const size_t key_size = record[0] == 4 ? kEcdsaUncompressedPointSize : kEcdsaCompressedPointSize;
+    if (size < key_size + kEcdsaDigestSize) return 2;
+    const auto *digest = record + key_size;
+    const auto *signature = digest + kEcdsaDigestSize;
+    const size_t length = size - key_size - kEcdsaDigestSize;
+    uint8_t point[kEcdsaPointSize];
+    const bool verified = raw ? length == kEcdsaSignatureSize &&
+        ecdsa_parse_public_key(curve, record, key_size, point) &&
+        ecdsa_verify_digest(curve, point, digest, signature)
+      : ecdsa_verify_der(curve, record, key_size, digest, signature, length);
+    puts(verified ? "valid" : "invalid");
+  }
+  return ferror(stdin) ? 2 : 0;
+}
+
 int main(int argc, char **argv)
 {
+  if (argc == 4 && !strcmp(argv[1], "ecdsa-vectors")) return ecdsa_vectors(argv[2], argv[3]);
   if (argc > 1 && !strcmp(argv[1], "key-backup")) return key_backup_probe(argc, argv);
   if (argc == 2 && !strcmp(argv[1], "link-pipe")) return link_pipe_main();
   if (argc == 2 && !strcmp(argv[1], "phone-pairing-ui")) return phone_pairing_ui_test();
   if (argc == 2 && !strcmp(argv[1], "phone-pairing-lifecycle")) return phone_pairing_lifecycle_test();
+  if (argc == 5 && !strcmp(argv[1], "bip340-verify")) {
+    uint8_t key[32], message[32], signature[64];
+    size_t size = 0;
+    if (!chain_parse_hex(argv[2], key, sizeof(key), &size) || size != sizeof(key) ||
+        !chain_parse_hex(argv[3], message, sizeof(message), &size) || size != sizeof(message) ||
+        !chain_parse_hex(argv[4], signature, sizeof(signature), &size) || size != sizeof(signature))
+      return 2;
+    puts(secp256k1_schnorr_verify(key, message, signature) ? "TRUE" : "FALSE");
+    return 0;
+  }
   if (argc == 2 && !strcmp(argv[1], "curve-selftest")) {
     const bool signatures = run_crypto_extended_self_tests();
     const bool agreement = run_x25519_self_tests();

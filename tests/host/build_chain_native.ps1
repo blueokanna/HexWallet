@@ -32,6 +32,21 @@ try {
   if ($LASTEXITCODE -ne 0) { throw 'Alephium / Zephyr derivation failed' }
   & 'build/chain-native/Release/chain_probe.exe' curve-selftest
   if ($LASTEXITCODE -ne 0) { throw 'Curve and signature vectors failed' }
+  # https://github.com/bitcoin/bips/blob/master/bip-0340/test-vectors.csv
+  # The wallet API accepts 32-byte messages. Vectors 15-18 have other lengths.
+  $vectors = 'tests/fixtures/bip340/test-vectors.csv'
+  if ((Get-FileHash $vectors -Algorithm SHA256).Hash -ne '34C9D1D9C3A88D524BC80778540DC43F8306EC249A7485293063C376DB851C2D') {
+    throw 'Unexpected BIP340 fixture digest'
+  }
+  $fixed = @(Import-Csv $vectors | Where-Object { $_.message.Length -eq 64 })
+  if ($fixed.Count -ne 15) { throw 'Missing BIP340 vectors' }
+  foreach ($v in $fixed) {
+    $verified = & 'build/chain-native/Release/chain_probe.exe' bip340-verify $v.'public key' $v.message $v.signature
+    if ($LASTEXITCODE -ne 0 -or $verified -cne $v.'verification result') {
+      throw "BIP340 verification mismatch on vector $($v.index)"
+    }
+  }
+  Write-Output "bip340=pass ($($fixed.Count) fixed-length verification vectors)"
   & 'build/chain-native/Release/chain_probe.exe' security-regressions
   if ($LASTEXITCODE -ne 0) { throw 'Codec bounds or EVM review binding regression failed' }
   & 'build/chain-native/Release/chain_probe.exe' phone-storage

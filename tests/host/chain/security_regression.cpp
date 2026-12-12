@@ -6,6 +6,7 @@
 #include "AlephiumTransaction.h"
 #include "AeternityTransaction.h"
 #include "ChainCommon.h"
+#include "CryptoExtended.h"
 #include "EvmTransaction.h"
 #include "SensitiveValue.h"
 #include "WalletCustody.h"
@@ -54,6 +55,13 @@ namespace
     size_t capacity = sizeof(encoded);
     CHECK(!b58enc(encoded, &capacity, bytes, SIZE_MAX));
     CHECK(!ripple_b58enc(encoded, &capacity, bytes, SIZE_MAX));
+    char long_prefix[512], kaspa[640] = {};
+    memset(long_prefix, 'a', sizeof(long_prefix) - 1);
+    long_prefix[sizeof(long_prefix) - 1] = '\0';
+    CHECK(!kaspa_bech32_encode("kaspa", 0, bytes, SIZE_MAX, kaspa, sizeof(kaspa)));
+    CHECK(!kaspa_bech32_encode(long_prefix, 8, bytes, 32, kaspa, sizeof(kaspa)));
+    CHECK(!kaspa_bech32_encode("kaspa", 8, bytes, 32, kaspa, 67) && !*kaspa);
+    CHECK(kaspa_bech32_encode("kaspa", 8, bytes, 32, kaspa, 68) && strlen(kaspa) == 67);
 
     // Lengths that used to wrap to small values must fail before reading input.
     uint8_t output[16];
@@ -155,7 +163,17 @@ namespace
     CHECK(evm_review_details(reviewed, details, sizeof(details)));
     CHECK(strstr(details, "UNVERIFIED CUSTOM TOKEN") != nullptr);
     CHECK(evm_review_amount(reviewed, "OTHER", amount, sizeof(amount)));
+    CHECK(!evm_review_native_total(reviewed, amount, sizeof(amount)) && !*amount);
+    EvmSigningRequest native{};
+    native.network = network;
+    native.maximum_fee = 1;
+    memset(native.amount + 24, 0xff, 8);
+    CHECK(evm_review_native_total(native, amount, sizeof(amount)) &&
+          !strcmp(amount, "18.446744073709551616 ETH"));
     char tiny[2] = {'x', 'x'};
+    CHECK(!evm_review_native_total(native, tiny, sizeof(tiny)) && !*tiny);
+    memset(native.amount, 0xff, sizeof(native.amount));
+    CHECK(!evm_review_native_total(native, amount, sizeof(amount)) && !*amount);
     CHECK(!evm_review_amount(reviewed, "OTHER", tiny, sizeof(tiny)) && tiny[0] == '\0');
     memset(reviewed.amount_text, '9', sizeof(reviewed.amount_text));
     CHECK(!evm_review_details(reviewed, details, sizeof(details)) && details[0] == '\0');

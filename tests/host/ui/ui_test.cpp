@@ -8,11 +8,13 @@
 
 static uint32_t test_now = 0;
 static bool test_partial = true, test_entropy = true, test_committed = true;
-static std::vector<std::string> sealed_lines;
 static lv_key_t input_key = LV_KEY_ENTER;
 static lv_indev_state_t input_state = LV_INDEV_STATE_RELEASED;
 static unsigned decisions = 0;
 static bool last_approval = false;
+static constexpr char phone_fingerprint[] = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+static lv_point_t touch_position{};
+static lv_indev_state_t touch_state = LV_INDEV_STATE_RELEASED;
 static uint16_t panel_width = 296, panel_height = 128;
 static uint8_t display_pixels[240 * 320 * 2];
 static size_t catalog_size = 10;
@@ -36,6 +38,31 @@ static void press_key(lv_indev_t *indev, lv_key_t key, bool hold = false) {
   lv_indev_read(indev);
 }
 static void decided(bool approved) { ++decisions; last_approval = approved; }
+static bool authorize_displayed_review() {
+  uint8_t digest[hexwallet::kReviewSealSize]{};
+  hexwallet::wallet_ui_review_digest(digest);
+  return hexwallet::wallet_ui_review_authorize(digest);
+}
+static void read_touch(lv_indev_t *, lv_indev_data_t *data) {
+  data->point = touch_position;
+  data->state = touch_state;
+}
+static void touch_button(lv_indev_t *pointer, lv_obj_t *button, bool hold, bool commit_during_press = false) {
+  lv_area_t area;
+  lv_obj_get_coords(button, &area);
+  touch_position = {(area.x1 + area.x2) / 2, (area.y1 + area.y2) / 2};
+  touch_state = LV_INDEV_STATE_PRESSED;
+  test_now += 40;
+  lv_indev_read(pointer);
+  if (commit_during_press) test_committed = true;
+  if (hold) {
+    test_now += 800;
+    lv_indev_read(pointer);
+  }
+  touch_state = LV_INDEV_STATE_RELEASED;
+  test_now += 40;
+  lv_indev_read(pointer);
+}
 static void flush(lv_display_t *display, const lv_area_t *, uint8_t *) {
   lv_display_flush_ready(display);
 }
@@ -174,27 +201,30 @@ namespace hexwallet
   }
   bool wallet_catalog_has(const WalletCatalogEntry &entry, WalletCapability cap) { return (entry.capabilities & cap) != 0; }
   bool random_fill_checked(void *out, size_t size) { memset(out, test_entropy ? 0x37 : 0, size); return test_entropy; }
-  bool review_seal_build(ReviewSeal *seal, const uint8_t *, const char *const *lines,
-                         size_t count, uint32_t now, uint32_t window)
-  {
-    sealed_lines.clear();
-    for (size_t index = 0; index < count; ++index)
-      sealed_lines.emplace_back(lines[index]);
-    *seal = {};
-    seal->built = true;
-    seal->expires_ms = now + window;
-    return true;
-  }
-  void review_seal_code(const ReviewSeal &, char out[9]) { memcpy(out, "1234ABCD", 9); }
-  void review_seal_mark_displayed(ReviewSeal *seal) { seal->displayed = seal->built; }
-  bool review_seal_authorize_rendered(ReviewSeal *seal, uint32_t now)
-  {
-    if (!seal->built || !seal->displayed || seal->consumed ||
-        static_cast<int32_t>(now - seal->expires_ms) >= 0)
-      return false;
-    seal->consumed = true;
-    return true;
-  }
+}
+
+// Read the actual LVGL hierarchy in display order, independently of the
+// firmware's list of sealed fields. The trailing seal is derived from them.
+static std::vector<std::string> sealed_lines;
+static void collect_review_labels(lv_obj_t *object) {
+  if (lv_obj_has_flag(object, LV_OBJ_FLAG_HIDDEN)) return;
+  if (lv_obj_check_type(object, &lv_label_class))
+    sealed_lines.emplace_back(lv_label_get_text(object));
+  for (uint32_t i = 0; i < lv_obj_get_child_count(object); ++i)
+    collect_review_labels(lv_obj_get_child(object, i));
+}
+static bool check_review_labels() {
+  using namespace hexwallet;
+  sealed_lines.clear();
+  collect_review_labels(screen_content);
+  char code[9];
+  if (sealed_lines.empty() || !wallet_ui_review_seal_code(code) ||
+      sealed_lines.back() != std::string(tr("SEAL ", "校验码 ")) + code)
+    return false;
+  sealed_lines.pop_back();
+  std::vector<const char *> labels;
+  for (const auto &text : sealed_lines) labels.push_back(text.c_str());
+  return review_seal_matches(review_seal, labels.data(), labels.size());
 }
 
 #define CHECK(condition)                                           \
@@ -299,6 +329,34 @@ static bool type_secret(lv_indev_t *keypad, const char *text) {
     mode = next;
   }
   return type_key(keypad, hexwallet::tr("Done", "完成"));
+}
+
+static bool page_to_reject(lv_indev_t *keypad, lv_group_t *group) {
+  using namespace hexwallet;
+  while (lv_group_get_focused(group) == screen_content) {
+    lv_obj_update_layout(screen_content);
+    const int before = lv_obj_get_scroll_y(screen_content);
+    press_key(keypad, LV_KEY_ENTER);
+    if (lv_group_get_focused(group) != screen_content) break;
+    const int moved = lv_obj_get_scroll_y(screen_content) - before;
+    if (moved <= 0 || moved > lv_obj_get_content_height(screen_content)) return false;
+  }
+  auto selected = lv_group_get_focused(group);
+  return selected && lv_obj_check_type(selected, &lv_button_class) &&
+         !strcmp(lv_label_get_text(lv_obj_get_child(selected, 0)), tr("REJECT", "拒绝"));
+}
+
+static bool visible_field(lv_obj_t *body, const char *text) {
+  if (lv_obj_has_flag(body, LV_OBJ_FLAG_HIDDEN)) return false;
+  if (lv_obj_check_type(body, &lv_label_class) && strstr(lv_label_get_text(body), text)) {
+    lv_area_t area, viewport;
+    lv_obj_get_coords(body, &area);
+    lv_obj_get_content_coords(hexwallet::screen_content, &viewport);
+    return area.y1 >= viewport.y1 && area.y2 <= viewport.y2 && area.x1 >= viewport.x1 && area.x2 <= viewport.x2;
+  }
+  for (uint32_t i = 0; i < lv_obj_get_child_count(body); ++i)
+    if (visible_field(lv_obj_get_child(body, i), text)) return true;
+  return false;
 }
 
 static int render_pages(lv_display_t *display, lv_indev_t *keypad, lv_group_t *group, const char *directory) {
@@ -467,26 +525,51 @@ static int render_pages(lv_display_t *display, lv_indev_t *keypad, lv_group_t *g
   CHECK(bottom() && shot("receive-long-bottom"));
   wallet_ui_show_catalog();
   WalletUiTransactionReview payment{};
-  payment.network = "ETH";
-  payment.outputs[0].address = address;
+  // Same EIP-1559 transfer as the independent phone protocol check.
+  payment.network = "ETH #1";
+  payment.outputs[0].address = "0x70997970c51812dc3a010c7d01b50e0d17dc79c8";
   payment.outputs[0].amount_text = "0.05 ETH";
-  payment.outputs[0].ownership = "EXTERNAL";
+  payment.outputs[0].ownership = "NATIVE TRANSFER";
   payment.outputs[0].ownership_is_label = true;
   payment.output_count = 1;
+  payment.fee_label = "MAX GAS FEE";
   payment.fee_text = "0.00042 ETH";
+  payment.total_label = "VALUE + MAX GAS";
   payment.total_text = "0.05042 ETH";
+  payment.details = "EIP-1559\nCHAIN ID 1\nFROM\n0xf3f50213c1d2e255e4b2bad430f8a38eef8d718e\n"
+                    "NONCE 3\nGAS LIMIT 21000\nMAX GAS PRICE 20000000000 WEI\nMAX PRIORITY 1000000000 WEI";
   payment.show_decision_buttons = true;
   wallet_ui_set_decision_callback(decided);
   wallet_ui_show_transaction(payment);
   CHECK(shot("review"));
+  CHECK(visible_field(screen_content, "ETH #1"));
+  CHECK(visible_field(screen_content, "0.05 ETH"));
+  CHECK(visible_field(screen_content, "0x7099 7970 c518 12dc 3a01\n0c7d 01b5 0e0d 17dc 79c8"));
+  CHECK(visible_field(screen_content, "0.00042 ETH"));
+  CHECK(visible_field(screen_content, "0.05042 ETH"));
+  CHECK(check_review_labels() && sealed_lines.size() == 9);
+  CHECK(sealed_lines[3] == "0x7099 7970 c518 12dc 3a01\n0c7d 01b5 0e0d 17dc 79c8");
+  CHECK(sealed_lines[6] == payment.details);
+  test_committed = false;
+  press_key(keypad, LV_KEY_NEXT);
+  press_key(keypad, LV_KEY_ENTER);
+  CHECK(!lv_obj_get_scroll_y(screen_content) && lv_group_get_focused(group) == screen_content);
+  test_committed = true;
+  press_key(keypad, LV_KEY_NEXT);
+  CHECK(lv_obj_get_scroll_y(screen_content) == lv_obj_get_y(lv_obj_get_child(screen_content, 2)));
+  press_key(keypad, LV_KEY_PREV);
+  CHECK(lv_obj_get_scroll_y(screen_content) == 0);
   press_key(keypad, LV_KEY_NEXT);
   CHECK(shot("scroll"));
-  press_key(keypad, LV_KEY_ENTER);
+  CHECK(page_to_reject(keypad, group));
   lv_obj_scroll_to_view_recursive(lv_group_get_focused(group), LV_ANIM_OFF);
   CHECK(shot("decision"));
+  char seal_code[9];
+  CHECK(wallet_ui_review_seal_code(seal_code) && visible_field(screen_content, seal_code));
   press_key(keypad, LV_KEY_NEXT);
   lv_obj_scroll_to_view_recursive(lv_group_get_focused(group), LV_ANIM_OFF);
   CHECK(shot("approval"));
+  CHECK(strstr(lv_label_get_text(status_label), "750 ms"));
   press_key(keypad, LV_KEY_ENTER);
   wallet_ui_service();
   CHECK(decisions == 0);
@@ -503,6 +586,7 @@ static int render_pages(lv_display_t *display, lv_indev_t *keypad, lv_group_t *g
   press_key(keypad, LV_KEY_NEXT);
   CHECK(lv_obj_get_scroll_y(screen_content) > 0 && shot("review-code-scroll"));
   CHECK(bottom() && shot("review-code-bottom"));
+  CHECK(check_review_labels() && visible_field(screen_content, "654321"));
   press_key(keypad, LV_KEY_ESC);
   CHECK(!review_seal_valid);
   test_entropy = false;
@@ -511,17 +595,21 @@ static int render_pages(lv_display_t *display, lv_indev_t *keypad, lv_group_t *g
   CHECK(!review_seal_valid && shot("review-error"));
   test_entropy = true;
   wallet_ui_show_refusal("Fee is outside the device limits.");
-  CHECK(!wallet_ui_review_authorize() && shot("refused"));
+  CHECK(!authorize_displayed_review() && shot("refused"));
   wallet_ui_show_refusal("Chain ID differs from the selected network.");
   CHECK(shot("wrong-network"));
   wallet_ui_set_decision_callback(decided);
-  wallet_ui_show_pairing(123456, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+  wallet_ui_show_pairing(123456, phone_fingerprint);
   CHECK(lv_group_get_focused(group) == screen_content && shot("pairing"));
+  CHECK(visible_field(screen_content, "01234567 89abcdef"));
+  CHECK(visible_field(screen_content, "123456"));
   press_key(keypad, LV_KEY_NEXT);
   CHECK(shot("pairing-scroll"));
-  press_key(keypad, LV_KEY_ENTER);
+  CHECK(page_to_reject(keypad, group));
   lv_obj_scroll_to_view_recursive(lv_group_get_focused(group), LV_ANIM_OFF);
   CHECK(shot("pairing-reject"));
+  CHECK(visible_field(screen_content, "01234567 89abcdef"));
+  CHECK(visible_field(screen_content, tr("Match 123456", "核对配对码 123456")));
   press_key(keypad, LV_KEY_NEXT);
   lv_obj_scroll_to_view_recursive(lv_group_get_focused(group), LV_ANIM_OFF);
   CHECK(shot("pairing-approve"));
@@ -568,9 +656,14 @@ int main(int argc, char **argv)
   lv_indev_set_type(keypad, LV_INDEV_TYPE_KEYPAD);
   lv_indev_set_read_cb(keypad, read_key);
   lv_indev_set_group(keypad, group);
+  auto pointer = lv_indev_create();
+  lv_indev_set_type(pointer, LV_INDEV_TYPE_POINTER);
+  lv_indev_set_mode(pointer, LV_INDEV_MODE_EVENT);
+  lv_indev_set_read_cb(pointer, read_touch);
   CHECK(wallet_ui_init());
   if (render) {
     const int result = render_pages(display, keypad, group, argv[2]);
+    lv_indev_delete(pointer);
     lv_indev_delete(keypad);
     lv_group_set_default(nullptr);
     lv_group_delete(group);
@@ -838,7 +931,8 @@ int main(int argc, char **argv)
   CHECK(!wallet_ui_set_language(original_language == WalletUiLanguage::English ? WalletUiLanguage::Chinese : WalletUiLanguage::English));
   CHECK(wallet_ui_language() == original_language);
   CHECK(companion_stage == nullptr && companion_canvas == nullptr);
-  CHECK(review_seal_valid && sealed_lines.size() == 71);
+  CHECK(check_review_labels() && sealed_lines.size() == 71);
+  CHECK(sealed_lines[1] == "1/16  1 ETH" && sealed_lines[61] == "16/16  1 ETH");
   CHECK(sealed_lines[64] == details[15]);
   CHECK(sealed_lines[65] == std::string(localize("MAXIMUM NETWORK FEE")) + "  0.002 ETH");
   CHECK(sealed_lines[67] == review.note);
@@ -851,20 +945,15 @@ int main(int argc, char **argv)
   CHECK(lv_obj_get_scroll_y(screen_content) > 0);
   CHECK(lv_group_send_data(group, LV_KEY_UP) == LV_RESULT_OK);
   CHECK(lv_obj_get_scroll_y(screen_content) == 0);
-  lv_obj_send_event(screen_content, LV_EVENT_CLICKED, nullptr);
-  lv_obj_t *action = lv_group_get_focused(group);
-  CHECK(action != screen_content && lv_obj_check_type(action, &lv_button_class));
-  CHECK(strcmp(lv_label_get_text(lv_obj_get_child(action, 0)), tr("REJECT", "拒绝")) == 0);
-  lv_group_focus_next(group);
-  CHECK(strcmp(lv_label_get_text(lv_obj_get_child(lv_group_get_focused(group), 0)), tr("HOLD TO APPROVE", "长按批准")) == 0);
-  CHECK(review_key_remap(keypad, LV_KEY_NEXT) == LV_KEY_NEXT);
-  lv_group_focus_obj(screen_content);
   wallet_ui_set_decision_callback(decided);
   press_key(keypad, LV_KEY_ENTER);
+  CHECK(lv_group_get_focused(group) == screen_content && lv_obj_get_scroll_y(screen_content) > 0);
+  CHECK(page_to_reject(keypad, group));
   wallet_ui_service();
   CHECK(decisions == 0);
-  CHECK(strcmp(lv_label_get_text(lv_obj_get_child(lv_group_get_focused(group), 0)), tr("REJECT", "拒绝")) == 0);
   press_key(keypad, LV_KEY_NEXT);
+  CHECK(strcmp(lv_label_get_text(lv_obj_get_child(lv_group_get_focused(group), 0)), tr("HOLD TO APPROVE", "长按批准")) == 0);
+  CHECK(review_key_remap(keypad, LV_KEY_NEXT) == LV_KEY_NEXT);
   press_key(keypad, LV_KEY_ENTER);
   wallet_ui_service();
   CHECK(decisions == 0);
@@ -886,28 +975,62 @@ int main(int argc, char **argv)
   CHECK(lv_obj_get_child_count(screen_content) == review_children);
   uint8_t digest[kReviewSealSize];
   CHECK(wallet_ui_review_digest(digest));
+  CHECK(!wallet_ui_review_authorize(nullptr));
   digest[0] ^= 1;
   CHECK(!wallet_ui_review_authorize(digest));
   digest[0] ^= 1;
   CHECK(wallet_ui_review_authorize(digest) && !wallet_ui_review_authorize(digest));
 
+  // With the same deterministic nonce, a changed amount alone must invalidate
+  // the digest saved by the first request, even if both screens are committed.
+  wallet_ui_show_transaction(review);
+  CHECK(wallet_ui_review_digest(digest));
+  review.outputs[0].amount_text = "2 ETH";
+  wallet_ui_show_transaction(review);
+  CHECK(check_review_labels() && !wallet_ui_review_authorize(digest));
+  CHECK(authorize_displayed_review());
+  review.outputs[0].amount_text = "1 ETH";
+  // Change an existing LVGL object without opening another page. The saved
+  // request digest is still correct, but the live review must fail permanently.
+  wallet_ui_show_transaction(review);
+  CHECK(wallet_ui_review_digest(digest));
+  auto amount_label = lv_obj_get_child(screen_content, 2);
+  CHECK(lv_obj_check_type(amount_label, &lv_label_class) &&
+        !strcmp(lv_label_get_text(amount_label), "1/16  1 ETH"));
+  lv_label_set_text(amount_label, "1/16  9 ETH");
+  CHECK(!wallet_ui_review_authorize(digest));
+  lv_label_set_text(amount_label, "1/16  1 ETH");
+  CHECK(check_review_labels() && !wallet_ui_review_authorize(digest));
+  wallet_ui_show_transaction(review);
+  CHECK(wallet_ui_review_digest(digest));
+  auto recipient_label = lv_obj_get_child(screen_content, 3);
+  CHECK(lv_obj_check_type(recipient_label, &lv_label_class) &&
+        !strncmp(lv_label_get_text(recipient_label), "0x1111", 6));
+  lv_obj_add_flag(recipient_label, LV_OBJ_FLAG_HIDDEN);
+  CHECK(!wallet_ui_review_authorize(digest));
+  lv_obj_remove_flag(recipient_label, LV_OBJ_FLAG_HIDDEN);
+  CHECK(!wallet_ui_review_authorize(digest));
+  wallet_ui_show_transaction(review);
+  CHECK(wallet_ui_review_digest(digest));
+  lv_label_set_text(lv_obj_get_child(screen_content, -1), "SEAL FFFFFFFF");
+  CHECK(!wallet_ui_review_authorize(digest));
   wallet_ui_show_transaction(review);
   wallet_ui_show_catalog();
-  CHECK(!wallet_ui_review_authorize());
+  CHECK(!wallet_ui_review_authorize(digest));
   CHECK(companion_canvas != nullptr);
   // Direct ancestor deletion fires LVGL's deletion callback too.
   lv_obj_clean(screen_content);
   CHECK(companion_stage == nullptr && companion_canvas == nullptr);
   wallet_ui_show_transaction(review);
   CHECK(wallet_ui_show_address("ETH", review.outputs[0].address, "m/44'/60'/0'/0/0"));
-  CHECK(!wallet_ui_review_authorize());
+  CHECK(!wallet_ui_review_authorize(digest));
   wallet_ui_show_transaction(review);
-  wallet_ui_show_pairing(123456, "paired fingerprint");
-  CHECK(!wallet_ui_review_authorize());
+  wallet_ui_show_pairing(123456, phone_fingerprint);
+  CHECK(!wallet_ui_review_authorize(digest));
   CHECK(!wallet_ui_set_language(WalletUiLanguage::Chinese));
   wallet_ui_set_decision_callback(decided);
   CHECK(lv_group_get_focused(group) == screen_content);
-  press_key(keypad, LV_KEY_ENTER);
+  CHECK(page_to_reject(keypad, group));
   press_key(keypad, LV_KEY_NEXT);
   press_key(keypad, LV_KEY_ENTER);
   wallet_ui_service();
@@ -922,8 +1045,8 @@ int main(int argc, char **argv)
   CHECK(decisions == 2 && !last_approval);
 
   wallet_ui_set_decision_callback(decided);
-  wallet_ui_show_pairing(123456, "0123456789abcdef");
-  press_key(keypad, LV_KEY_ENTER);
+  wallet_ui_show_pairing(123456, phone_fingerprint);
+  CHECK(page_to_reject(keypad, group));
   press_key(keypad, LV_KEY_NEXT);
   press_key(keypad, LV_KEY_ENTER, true);
   wallet_ui_service();
@@ -932,62 +1055,100 @@ int main(int argc, char **argv)
   wallet_ui_service();
   CHECK(decisions == 3);
   wallet_ui_set_decision_callback(decided);
-  wallet_ui_show_pairing(1000000, "0123456789abcdef");
+  wallet_ui_show_pairing(123456, phone_fingerprint);
+  CHECK(!wallet_ui_review_digest(digest) && page_to_reject(keypad, group));
+  press_key(keypad, LV_KEY_NEXT);
+  press_key(keypad, LV_KEY_ENTER, true);
+  CHECK(decision_pending);
+  lv_label_set_text(lv_obj_get_child(screen_content, 3),
+                    "01234567 89abcdef 01234567 89abcdef\n01234567 89abcdef 01234567 89abcdee");
+  wallet_ui_service();
+  CHECK(decisions == 4 && !last_approval);
+  test_entropy = false;
+  wallet_ui_set_decision_callback(decided);
+  wallet_ui_show_pairing(123456, phone_fingerprint);
+  CHECK(!pairing_page && !decision_callback && !wallet_ui_review_digest(digest));
+  test_entropy = true;
+  wallet_ui_set_decision_callback(decided);
+  wallet_ui_show_pairing(1000000, phone_fingerprint);
   CHECK(!pairing_page && !decision_callback);
   wallet_ui_set_decision_callback(decided);
   wallet_ui_show_pairing(123456, "abc\xE2\x80\xAE" "def");
   CHECK(!pairing_page && !decision_callback);
 
-  const std::string long_fingerprint(220, 'f');
-  wallet_ui_show_pairing(123456, long_fingerprint.c_str());
-  CHECK(strcmp(lv_label_get_text(lv_obj_get_child(screen_content, 3)), long_fingerprint.c_str()) == 0);
+  for (auto invalid : {std::string(63, 'f'), std::string(65, '0'), std::string(64, 'g')}) {
+    wallet_ui_set_decision_callback(decided);
+    wallet_ui_show_pairing(123456, invalid.c_str());
+    CHECK(!pairing_page && !decision_callback);
+  }
+  wallet_ui_set_decision_callback(decided);
+  wallet_ui_show_pairing(123, phone_fingerprint);
+  CHECK(strstr(lv_label_get_text(lv_obj_get_child(screen_content, 0)), "000123"));
+  CHECK(!strcmp(lv_label_get_text(lv_obj_get_child(screen_content, 3)),
+                "01234567 89abcdef 01234567 89abcdef\n01234567 89abcdef 01234567 89abcdef"));
+  wallet_ui_set_authenticated(false);
+  CHECK(!decision_callback && !pairing_page && current_page == Page::Home);
   wallet_ui_show_catalog();
 
   review.output_count = kWalletUiMaxTransactionOutputs + 1;
   wallet_ui_show_transaction(review);
-  CHECK(!wallet_ui_review_authorize());
+  CHECK(!authorize_displayed_review());
   review.output_count = 1;
+  review.fee_text = nullptr;
+  wallet_ui_show_transaction(review);
+  CHECK(!authorize_displayed_review());
+  review.use_satoshi_units = true;
+  review.outputs[0].amount_text = nullptr;
+  review.outputs[0].value = 2000;
+  review.fee = 100;
+  review.fee_rate = 1;
+  wallet_ui_show_transaction(review);
+  CHECK(check_review_labels() && sealed_lines.size() > 5 && sealed_lines[1] == "2000 sat" && sealed_lines[5].find("1 sat/vB") != std::string::npos);
+  review.use_satoshi_units = false;
+  review.fee_text = "0.002 ETH";
+  wallet_ui_show_transaction(review);
+  CHECK(!authorize_displayed_review());
   std::string overlong(256, '9');
   review.outputs[0].amount_text = overlong.c_str();
   wallet_ui_show_transaction(review);
-  CHECK(!wallet_ui_review_authorize());
+  CHECK(!authorize_displayed_review());
   review.outputs[0].amount_text = "1 ETH";
   test_entropy = false;
   wallet_ui_show_transaction(review);
-  CHECK(!wallet_ui_review_authorize());
+  CHECK(!authorize_displayed_review());
   test_entropy = true;
   const char *bad_text[] = {"abc\xE2\x80\xAE" "def", "abc\rdef", "abc\tdef", "\xc0\xaf", "\xf0\x9f\x92\xb0", "\xe4"};
   for (const char *text : bad_text) {
     review.outputs[0].details = text;
     wallet_ui_show_transaction(review);
-    CHECK(!review_seal_valid && !wallet_ui_review_authorize());
+    CHECK(!review_seal_valid && !authorize_displayed_review());
   }
   review.outputs[0].details = details[0].c_str();
   wallet_ui_show_transaction(review);
   test_committed = false;
-  CHECK(!wallet_ui_review_authorize());
+  CHECK(!authorize_displayed_review());
   test_committed = true;
-  CHECK(wallet_ui_review_authorize());
+  CHECK(authorize_displayed_review());
   wallet_ui_show_transaction(review);
   wallet_ui_service();
   CHECK(review_seal.displayed);
   test_committed = false;
-  CHECK(!wallet_ui_review_authorize()); // A previously displayed frame can fail later.
+  CHECK(!authorize_displayed_review()); // A previously displayed frame can fail later.
   test_committed = true;
-  CHECK(wallet_ui_review_authorize());
+  CHECK(authorize_displayed_review());
   wallet_ui_show_transaction(review);
   test_now += kReviewSealWindowMs;
-  CHECK(!wallet_ui_review_authorize());
+  CHECK(!authorize_displayed_review());
   // A host-supplied account named EXTERNAL must never turn into an ownership claim.
   review.outputs[0].ownership = "EXTERNAL";
   review.outputs[0].ownership_is_label = false;
   wallet_ui_show_transaction(review);
-  CHECK(sealed_lines[3] == "EXTERNAL");
+  CHECK(check_review_labels() && sealed_lines.size() > 3 && sealed_lines[3] == "EXTERNAL");
   review.outputs[0].ownership_is_label = true;
   wallet_ui_show_transaction(review);
-  CHECK(sealed_lines[3] == localize("EXTERNAL"));
+  CHECK(check_review_labels() && sealed_lines.size() > 2 && sealed_lines[2] == localize("EXTERNAL"));
   CHECK(wallet_ui_show_otp("Example", "alice@example.com", "012345", 2000000030));
-  CHECK(otp_visible && strcmp(otp_text, "012345") == 0 && !wallet_ui_review_authorize());
+  CHECK(otp_visible && strcmp(otp_text, "012345") == 0 && !authorize_displayed_review());
   CHECK(!wallet_ui_set_language(WalletUiLanguage::Chinese));
   wallet_ui_hide_otp();
   CHECK(!otp_visible && otp_text[0] == 0);
@@ -997,7 +1158,7 @@ int main(int argc, char **argv)
   CHECK(!otp_visible && otp_text[0] == 0);
   // Expiry of an earlier code must not erase a later transaction review.
   wallet_ui_hide_otp();
-  CHECK(wallet_ui_review_authorize());
+  CHECK(authorize_displayed_review());
   open_page(Page::Companion);
   lv_obj_update_layout(screen_content);
   CHECK(companion_canvas && companion_stage);
@@ -1041,6 +1202,29 @@ int main(int argc, char **argv)
     lv_obj_get_coords(canvas, &after);
     CHECK(!memcmp(&before, &after, sizeof(before)) && lv_obj_get_scroll_y(screen_content) == 0);
     CHECK(!wallet_ui_show_address("ETH", "", "m/44'/60'/0'/0/1"));
+    for (bool pairing : {false, true}) {
+      wallet_ui_set_decision_callback(decided);
+      if (pairing) wallet_ui_show_pairing(123456, phone_fingerprint);
+      else wallet_ui_show_transaction(review);
+      CHECK(page_to_reject(keypad, group));
+      auto reject = lv_group_get_focused(group);
+      auto approve = lv_obj_get_child(lv_obj_get_parent(reject), 1);
+      lv_obj_scroll_to_view_recursive(approve, LV_ANIM_OFF);
+      lv_obj_update_layout(screen_content);
+      CHECK(lv_obj_get_height(approve) >= 44 && audit_labels(lv_obj_get_parent(reject)));
+      const unsigned before_decision = decisions;
+      touch_button(pointer, approve, false);
+      wallet_ui_service();
+      CHECK(decisions == before_decision);
+      test_committed = false;
+      touch_button(pointer, approve, true, true);
+      wallet_ui_service();
+      CHECK(decisions == before_decision);
+      touch_button(pointer, approve, true);
+      wallet_ui_service();
+      CHECK(decisions == before_decision + 1 && last_approval);
+      if (!pairing) CHECK(authorize_displayed_review());
+    }
     open_page(Page::Search);
     CHECK(input_matrix && lv_obj_get_child_count(screen_content) > 0);
     auto toolbar = lv_obj_get_child(screen_content, 0);
@@ -1072,8 +1256,9 @@ int main(int argc, char **argv)
   wallet_ui_service();
   const BitcoinBackupResult empty_result{};
   CHECK(!memcmp(&setup_key.result, &empty_result, sizeof(empty_result)) && !text_input.size());
-  CHECK(!wallet_ui_ready() && !wallet_ui_review_authorize());
+  CHECK(!wallet_ui_ready() && !authorize_displayed_review());
   wallet_ui_service();
+  lv_indev_delete(pointer);
   lv_indev_delete(keypad);
   lv_group_set_default(nullptr);
   lv_group_delete(group);

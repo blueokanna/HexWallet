@@ -2,16 +2,15 @@
 
 [English](Testing) · [首页](Home-zh)
 
-这一页背后只有一条规则：没有可失败测试的断言，不算断言。下面所有命令都能在本地跑，CI 跑的是同一套。
+在仓库根目录执行命令。Arduino 核心、LVGL、Mbed TLS 和 SDK 依赖的安装步骤见 [Windows 构建说明](https://github.com/blueokanna/HexWallet/blob/main/README_CN.md#主机检查)。主机签名使用公开测试凭据。7 号板的生产钱包会话仍返回 `CustodyUnavailable`。屏幕时序、可信相机采集、初次配对和 SE051 不可导出密钥签名均待实机验收。
 
-## 主 host 套件
+## 主机自检
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File tests/host/build.ps1
 ```
 
-用 MSVC 配合"指定版本 ESP32 core 的 mbedTLS 头文件"编译固件源码，然后跑 `host_test.exe`。
-每项检查单独输出结果。以下是部分检查名称。
+脚本使用 MSVC 和指定版本 Arduino-ESP32 核心中的 Mbed TLS 头文件编译固件源码，再运行 `host_test.exe`。每项检查单独输出结果。下表列出部分检查名称。
 
 ```text
 crypto-primitives=pass      bip39=pass              bip32=pass
@@ -30,30 +29,75 @@ se051-apdu=pass             scp03=pass              trust-anchor=pass
 random-source=pass          catalog=pass            mining-catalog=pass
 ```
 
-套件还会编出 `link_pipe.exe`（手机链路夹具）、`nfc_port_test.exe`、`worker_execution_test.exe`、
-`catalog_dump.exe` 和逐链探针。失败会以非零退出并点名是哪一项。
+套件还会生成 `link_pipe.exe`（手机链路测试程序）、`nfc_port_test.exe`、`worker_execution_test.exe`、`catalog_dump.exe` 和逐链探针。检查失败时，程序报告失败项并返回非零退出码。
 
-| 套件 | 证明什么 |
+| 套件 | 检查范围 |
 | --- | --- |
-| `build_clang_ubsan.ps1` | 同一份源码在 clang + UBSan 下能编；跑到的路径里出现未定义行为会被报出来 |
-| `build_chain_native.ps1` | 链代码链接的是真正的 mbedTLS 3.6.5，不是 host shim |
-| `device_compile_check.ps1` | 每个纯 C++ 固件文件都能为 Xtensa（S3）编译；加 `-Target esp32p4` 则编 RISC-V；加 `-StackBudget 5120` 时，跑在 32 KB Arduino loop 任务上的帧一旦超过该栈的六分之一就失败；同时检查生产版 CLI 目标文件里不再引用任何自检代码（这个引用过去把 546 KB 测试缓冲区留在 `.bss` 里） |
-| `p4_runtime_compile_check.ps1` | worker 与签名编排在 P4 上能编 |
+| `build_clang_ubsan.ps1` | 使用 Clang 和 UBSan 检测已执行路径中的未定义行为 |
+| `build_chain_native.ps1` | 使用 Mbed TLS 3.6.5 验证固件签名和生产托管策略 |
+| `device_compile_check.ps1` | Xtensa 或 P4 RISC-V 交叉编译，检查生产版 CLI 对自检代码的引用。`-Target esp32p4 -StackBudget 5120` 将受检循环任务的单个栈帧限制在 5,120 字节内。运行时栈占用需另行测量 |
+| `p4_runtime_compile_check.ps1` | P4 后台任务和签名流程编译检查 |
 | `board_port_compile_check.ps1` | `WalletBoardPort.cpp` + `WalletUi.cpp` 在所有板型上对真实 LVGL 9.5 头文件编译 |
 | `epd_driver_compile_check.ps1` | GxEPD2 路径能对固定提交编译 |
 | `se051_port_check.ps1`（及 `-Device`） | SE051 传输故障行为，然后用真实 P4/Arduino 头文件编译 |
-| `ui_check.ps1` | LVGL 对象生命周期、审查渲染、精灵动画回归 |
+| `ui_check.ps1` | LVGL 对象生命周期、审阅摘要、本地批准、双语渲染和模拟板级输入输出 |
 | `qr_cross_check.ps1` | 所有版本/等级/掩码矩阵与 nayuki/QR-Code-generator 一致 |
 | `evm_access_list_check.ps1` | 独立生成的 EIP-2930 向量 |
-| `policy_check.ps1` | 已撤回资产 排除、撤链钉死、mining 解析、无网络栈、托管拒绝、无界拷贝基线 |
-| host 套件里的 `admission=` | `WalletAdmission.cpp` 里被拒绝的身份，不会解析出网络配置或目录条目；开机自检同样会跑 |
-| `policy_check_test.ps1` | 策略检查器本身在应该失败时会失败 |
+| `policy_check.ps1` | 已撤回资产排除、挖矿目录解析、网络栈排除、托管拒绝和无界字符串复制限制 |
+| 主机自检的 `admission=` | 验证已拒绝的资产标识无法解析为网络配置或目录条目。启动自检也执行此项检查 |
+| `policy_check_test.ps1` | 验证策略检查器能够识别违规用例 |
 | `tests/host/auth`（CMake） | TOTP、传输矩阵与本地批准 |
-| `mining_catalog_test.py` | 钉死的 MiningPoolStats 身份映射 |
+| `build_chain_native.ps1` 中的 `cli_auth_storage` | 在模拟 NVS 和板级输入输出下运行固件串口认证代码，覆盖重新认证、旧挑战与证明重放、计时器回绕、会话超时后批准及存储故障 |
+| `mining_catalog_test.py` | 固定版本的 MiningPoolStats 资产标识映射 |
 | `generate_mining_catalog.py --check` | 提交的表和报告与生成器一致 |
 | `native_coverage.ps1` | 从编译产物重新生成能力矩阵 |
 
-## 签名前的审查一致性回归
+## 交易审阅与签名验证
+
+`build_chain_native.ps1` 核对 `build/chain-mbedtls` 的提交和 [BIP 340 官方 CSV](https://github.com/bitcoin/bips/blob/master/bip-0340/test-vectors.csv) 的 SHA-256。编号 0–14 的 15 组 32 字节消息向量均得到预期验签结果。编号 15–18 的消息长度超出当前接口范围。secp256k1 与 P-256 的曲线测试覆盖零标量、互逆点和无穷远点。
+
+[Wycheproof](https://github.com/C2SP/wycheproof/tree/c0cfeee0654850a5f407628a00381e6e685227cd/testvectors_v1) 测试覆盖两条曲线的 ECDSA/SHA-256 验签。构建原生链探针后运行以下命令。固定提交只需获取一次，脚本直接读取四个 Git 对象并核对 SHA-256。
+
+```powershell
+git init build/wycheproof-source
+git -C build/wycheproof-source fetch --depth 1 https://github.com/C2SP/wycheproof.git c0cfeee0654850a5f407628a00381e6e685227cd
+python tests/host/ecdsa_wycheproof.py
+```
+
+全部 1,474 组用例在 SEC1 压缩和未压缩公钥下均符合预期。固件验签函数处理了 960 组 DER 和 475 组固定长度 IEEE P1363 用例。其余 39 组 P1363 签名长度错误，主机探针在调用 64 字节接口前拒绝了这些输入。
+
+运行 `build.ps1` 和 `build_chain_native.ps1`，在 `tools` 与 `tests/host/protocol-oracles` 安装锁定版本的依赖后，执行以下命令。
+
+```powershell
+$env:NODE_PATH = (Resolve-Path tests/host/protocol-oracles/node_modules).Path
+node tests/host/protocol_sdk_check.cjs build/chain-native/Release/chain_probe.exe
+./tests/host/evm_access_list_check.ps1
+./tests/host/psbt_audit/run.ps1
+./tests/host/taproot_audit/run.ps1
+```
+
+协议测试模拟手机请求与面板决定。62 个 EVM 网络的 82 笔原生转账签名均与 ethers 一致，另有一笔 EIP-1559 交易与界面测试共用。访问列表套件包含 502 项检查。
+
+| 网络 | 独立检查内容 |
+| --- | --- |
+| TRON | 原生转账、TRC-10 和 TRC-20 的金额、费用标签、完整交易 ID 和可恢复签名 |
+| XRP | 核对规范 Payment 编码、双方地址、含手续费的合计及低 S 值 DER 签名，分别覆盖无目标标签、零值标签和非零标签 |
+| Algorand、NEAR、Tezos 和 Stellar | 核对已签名交易结构，使用 Web Crypto 和独立构造的签名输入验证 Ed25519 签名 |
+| Solana 和 Cosmos | 对照 Solana SDK 和 CosmJS 的交易字节，部分操作包含模拟 RPC 检查 |
+
+本地 Git 历史包含 `b930622` 时，可运行 `./tests/host/verification_bench.ps1 -Baseline b930622 -Rounds 7` 对比主机耗时。两套构建仅替换 `src/EcdsaCurve.h`。脚本核对输入哈希，逐轮交换两个版本的执行顺序，每种算法每轮验签 96 次。计时排除密钥派生、签名和负向检查。ESP32-P4 耗时需在实板测量。
+
+`build/verification-bench/results.csv` 保存每轮的单次验签平均耗时。同目录的 `summary.json` 以微秒记录各轮均值的中位数、范围和中位绝对偏差，并保存处理器、编译器、源码版本及输入哈希。
+
+2026-12-12 的主机测试使用 Intel Core i7-11850H、MSVC 19.52.37029 `/O2` 和 Mbed TLS 3.6.5，对比头文件的 Git 对象 `b1b7464` 与 `bd3a50f`。测试前后采样的 CPU 负载分别为 79% 和 57%。下表以中位数和中位绝对偏差表示七轮均值的分布，结果仅适用于本次主机环境。
+
+| 验签算法 | 基线（微秒） | 更新后（微秒） | 中位耗时降幅 |
+| --- | ---: | ---: | ---: |
+| ECDSA secp256k1 | 1,794.6 ± 100.4 | 894.5 ± 89.4 | 50.16% |
+| ECDSA P-256 | 1,854.2 ± 74.8 | 916.2 ± 89.7 | 50.59% |
+| BIP 340 | 1,719.9 ± 41.0 | 851.6 ± 29.1 | 50.49% |
+
+### 签名前的一致性回归
 
 `build_chain_native.ps1` 会运行 `cosmos-sign-selftest` 与 `cryptonote-sign-selftest`，使用真实 Mbed TLS 后端。
 
@@ -63,13 +107,37 @@ Monero/Zephyr 在签名前再次验证输入归属、输出派生、金额承诺
 
 XRP/Kaspa 的 `chain_probe signing-audit all` 使用真实密码库，覆盖 22/29 项审阅篡改、数组越界和短输出缓冲区。XRP 从保留的原始载荷重新构建完整审阅；Kaspa 重算费用、地址与质量，并用 256 位摘要绑定所有已审阅字段和派生路径。失败时签名输出清零。
 
-`kaspa_reference.py` 使用固定上游 schema 和 Google Protobuf 独立比较 4 组广播编码、72 个 sighash、交易 ID 与质量；另外独立验证真实固件生成的 Schnorr 签名。安装 `tests/host/reference-requirements.txt` 后运行；`build_chain_native.ps1` 和 CI 已接入。来源、校验和及边界见 [Kaspa 参考测试](https://github.com/blueokanna/HexWallet/blob/main/tests/fixtures/kaspa/README.md)。
+`kaspa_reference.py` 使用固定版本的上游消息定义和 Google Protobuf 独立比较 4 组交易编码、72 个签名哈希、交易 ID 与质量。含 P2SH 和 P2PK 两个输出的付款还会核对审阅地址、手续费、已签名交易字节与 Schnorr 签名。来源和校验和见 [Kaspa 参考测试](https://github.com/blueokanna/HexWallet/blob/main/tests/fixtures/kaspa/README.md)。生产策略测试中，214 个目录条目有 211 个通过协议层收款准入，Hive、Ryo、Zano 被拒绝。收款另需有效的托管会话。
 
 上述用例验证各自的代码路径。Ryo 和 Zano 的隔离节点付款回执列在下文。MCU 上的最坏执行时间、worker 栈高水位、实板断电恢复与独立安全审计仍待实测。
 
+## 显示与本地批准
+
+`ui_check.ps1` 使用已应用补丁的 LVGL 9.5.0、固件 `TrustAnchor.cpp` 和 Mbed TLS 3.6.5。测试程序提供确定性随机数并模拟显示就绪状态，按顺序遍历 LVGL 标签，核对审阅摘要和可见校验码。测试还覆盖翻页、默认聚焦拒绝、同一输入设备长按 750 毫秒、显示就绪检查和授权单次消费。
+
+回归测试直接在当前页面修改金额、隐藏收款地址或替换校验码，三种情况均无法授权。拒绝后恢复原金额或收款地址，原凭据仍然失效。另一个用例在长按完成后、配对回调执行前修改指纹末位，回调收到拒绝结果。
+
+MSVC Release 和 Clang 22 ASan/UBSan 各通过 12 项测试。两套构建在 66 个状态下生成的 132 帧双语画面逐字节一致。ZXing 在每种语言的三个滚动位置均解出预期收款地址。复现时按[字体说明](https://github.com/blueokanna/HexWallet/blob/main/assets/fonts/README.md)准备字体，设置 `HEXWALLET_LVGL_DIR`，在能调用 Ninja 与 clang-cl 的 x64 Visual Studio 开发者 PowerShell 中执行以下命令。
+
+```powershell
+./tests/host/ui_check.ps1
+$rt = Join-Path ((clang-cl --print-resource-dir).Trim()) 'lib/windows'
+$env:LIB = "$rt;$env:LIB"
+$env:PATH = "$rt;$env:PATH"
+$san = '-fsanitize=address,undefined -fno-sanitize-recover=all'
+cmake -S tests/host/ui -B build/ui-sanitized22 -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo `
+  -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl "-DLVGL_SOURCE_DIR=$env:HEXWALLET_LVGL_DIR" `
+  "-DCMAKE_C_FLAGS=$san" "-DCMAKE_CXX_FLAGS=$san" `
+  '-DCMAKE_EXE_LINKER_FLAGS=clang_rt.asan_dynamic-x86_64.lib /wholearchive:clang_rt.asan_dynamic_runtime_thunk-x86_64.lib'
+cmake --build build/ui-sanitized22 --parallel 4
+ctest --test-dir build/ui-sanitized22 --output-on-failure
+python -m pip install Pillow==12.3.0 zxing-cpp==2.3.0
+python tests/host/ui/export_panel.py build/ui-test/panel-frames build/gallery --compare build/ui-sanitized22/panel-frames
+```
+
 ## 独立审计夹具
 
-这些夹具把固件和不属于固件的东西对比：
+PSBT 和 Taproot 共用 `tests/host/bitcoin_audit.cmake` 中的固件依赖清单。脚本在执行前后核对受检源码与构建文件的哈希，文件在运行期间发生变化时判定失败。最近一次运行通过 172 项 PSBT 检查和 13 项 Taproot 检查。结果与哈希分别保存在 `build/psbt-audit` 和 `build/taproot-audit`。
 
 | 夹具 | 参照实现 |
 | --- | --- |

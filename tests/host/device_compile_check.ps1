@@ -176,6 +176,15 @@ $parityRsp = Join-Path $objDir "parity-includes.rsp"
 ($parityArgs | ForEach-Object { $_ -replace '\\', '/' }) |
     Set-Content $parityRsp -Encoding ASCII
 $parityRspArg = "@" + ($parityRsp -replace '\\', '/')
+# The P4 HAL uses GNU typeof. Use the SDK's effective C++ dialect for the
+# Arduino headers, keeping the portable source checks above in strict C++17.
+$parityStandard = '-std=gnu++17'
+$cppFlags = Join-Path $libs 'flags\cpp_flags'
+if (Test-Path -LiteralPath $cppFlags) {
+  foreach ($flag in ((Get-Content -LiteralPath $cppFlags -Raw) -split '\s+')) {
+    if ($flag -match '^-std=(gnu|c)\+\+[a-z0-9]+$') { $parityStandard = $flag }
+  }
+}
 $stackUsageFlags = @()
 if ($StackBudget -gt 0) { $stackUsageFlags += "-fstack-usage" }
 foreach ($s in $paritySources) {
@@ -186,7 +195,7 @@ foreach ($s in $paritySources) {
   $ErrorActionPreference = "Continue"
   # LVGL is not on this include path; the parity step is about the Arduino/IDF
   # branches, so the UI is switched off instead of pointing at a missing header.
-  & $gcc @architectureFlags -std=c++17 -O2 -Wall -Wno-unused-parameter `
+  & $gcc @architectureFlags $parityStandard -O2 -Wall -Wno-unused-parameter `
       -DARDUINO=10819 -DARDUINO_ARCH_ESP32 -DESP_PLATFORM -DHEXWALLET_ENABLE_LVGL=0 `
       -DMBEDTLS_ALLOW_PRIVATE_ACCESS @stackUsageFlags $parityRspArg -c $src -o $obj *> $log
   $rc = $global:LASTEXITCODE
