@@ -35,7 +35,9 @@ HexWallet 是面向 ESP32-P4 和 ESP32-S3 的离线交易审阅固件。固件�
 
 ## 构建与验证
 
-安装 Git、Arduino CLI 和 Python 3 后，在仓库根目录通过 PowerShell 执行以下命令。构建使用独立的 Arduino 数据目录，并应用仓库内的 LVGL 补丁。
+[S3 AMOLED 和无屏版](wiki/Build-and-Flash-zh.md#编译)使用 Arduino-ESP32 3.3.10。T-Display-S3 AMOLED 配置使用 16 MiB Flash，两个 OTA 槽各 3 MiB。两种无屏配置均保留 4 MiB 布局。
+
+编译 P4 墨水屏版需安装 Git、Arduino CLI 和 Python 3.8 或更高版本。在仓库根目录通过 PowerShell 执行以下命令，构建使用独立的 Arduino 数据目录并应用仓库内的 LVGL 补丁。Windows 下 SDK 路径过长可能导致 GCC 找不到 `bits/c++config.h`。遇到此问题时，在安装核心前将数据目录改为 `D:\hw-sdk` 等短路径。
 
 ```powershell
 $env:ARDUINO_DIRECTORIES_DATA = Join-Path $PWD 'build/arduino-data'

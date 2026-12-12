@@ -9,11 +9,13 @@
 | arduino-cli | 1.5.1 |
 | esp32 core | 7 号板使用 3.3.13，其余档位使用 3.3.10 |
 | LVGL | 9.5.0（`v9.5.0`） |
-| Python | 3.x，用于 7 号板镜像检查、生成器和主机测试 |
+| Python | 镜像检查需要 3.8 或更高版本，生成器和主机测试使用 Python 3 |
 | Visual Studio 2022 C++ 工具 | host 测试套件（MSVC `cl.exe`） |
 | mbedTLS | `build/chain-mbedtls` 下的 3.6.5，用于原生链测试 |
 
 ```powershell
+$env:ARDUINO_BOARD_MANAGER_ADDITIONAL_URLS = 'https://espressif.github.io/arduino-esp32/package_esp32_index.json'
+arduino-cli core update-index
 arduino-cli core install esp32:esp32@3.3.10
 git clone --depth 1 --branch v9.5.0 https://github.com/lvgl/lvgl.git "$HOME/Arduino/libraries/lvgl"
 powershell -ExecutionPolicy Bypass -File tools/prepare_lvgl.ps1 -Directory "$HOME/Arduino/libraries/lvgl"
@@ -23,34 +25,46 @@ powershell -ExecutionPolicy Bypass -File tools/prepare_lvgl.ps1 -Directory "$HOM
 
 ## 编译
 
-带屏钱包（1 号板，默认）：
+### S3 AMOLED（1 号板）
+
+默认 S3 配置适用于配备 16 MiB Flash 和 8 MiB OPI PSRAM 的 [LilyGO T-Display-S3 AMOLED](https://github.com/Xinyuan-LilyGO/LilyGo-AMOLED-Series/blob/1f2f3fb67c646e1f8c5184a1640a4f1acc27d6f4/README.MD)。厂商推荐的 `app3M_fat9M_16MB` 布局在 `0x10000` 和 `0x310000` 各提供一个 3 MiB 应用槽。显示版固件已超过 `min_spiffs` 每槽 1,966,080 字节的限制。
 
 ```powershell
-arduino-cli compile --fqbn esp32:esp32:esp32s3:PartitionScheme=min_spiffs,PSRAM=opi `
-  --library "$HOME/Arduino/libraries/lvgl" `
-  --build-property compiler.cpp.extra_flags=-DLV_CONF_INCLUDE_SIMPLE `
-  --build-property compiler.c.extra_flags=-DLV_CONF_INCLUDE_SIMPLE .
+arduino-cli compile --fqbn esp32:esp32:esp32s3:FlashSize=16M,PartitionScheme=app3M_fat9M_16MB,PSRAM=opi `
+  --build-path build/ci-s3-display --library "$HOME/Arduino/libraries/lvgl" `
+  --build-property "compiler.cpp.extra_flags=-DLV_CONF_INCLUDE_SIMPLE -DHEXWALLET_BOARD=1" `
+  --build-property "compiler.c.extra_flags=-DLV_CONF_INCLUDE_SIMPLE -DHEXWALLET_BOARD=1" .
+if ($LASTEXITCODE) { throw 'S3 display build failed' }
+python tools/check_esp32_image.py build/ci-s3-display s3-display
 ```
 
-P4 墨水屏钱包（`esp32p4` 上必须显式指定 7 号板）：
+### 无屏 CLI（6 号板）
+
+两种无屏配置均使用 4 MiB Flash 和 `min_spiffs` 双槽布局，禁用 PSRAM，无需安装 LVGL。
+
+```powershell
+arduino-cli compile --fqbn esp32:esp32:esp32s3:FlashSize=4M,PartitionScheme=min_spiffs,PSRAM=disabled `
+  --build-path build/ci-s3-headless `
+  --build-property compiler.cpp.extra_flags=-DHEXWALLET_BOARD=6 `
+  --build-property compiler.c.extra_flags=-DHEXWALLET_BOARD=6 .
+if ($LASTEXITCODE) { throw 'S3 headless build failed' }
+python tools/check_esp32_image.py build/ci-s3-headless s3-headless
+```
+
+编译 P4 无屏版时，将 `esp32s3` 改为 `esp32p4`，并将所有 `s3-headless` 改为 `p4-headless`。BOOT 引脚在 S3 上默认为 GPIO0，在 P4 上默认为 GPIO35。其他接线可通过 `HEXWALLET_PIN_USER_BUTTON` 指定。
+
+### P4 墨水屏（7 号板）
 
 ```powershell
 arduino-cli core install esp32:esp32@3.3.13
 ./tools/build_p4_board.ps1
 ```
 
-无屏 CLI 构建省去 LVGL 和显示驱动。
+### 构建检查
 
-```powershell
-arduino-cli compile --fqbn esp32:esp32:esp32s3:PartitionScheme=min_spiffs `
-  --build-property compiler.cpp.extra_flags=-DHEXWALLET_BOARD=6 `
-  --build-property compiler.c.extra_flags=-DHEXWALLET_BOARD=6 .
-```
+CI 对四种配置校验镜像头中的芯片型号和 Flash 容量、二进制分区表、两个 OTA 槽、镜像摘要及合并镜像的组件偏移。Actions 摘要按包含文件头和填充字节的完整应用 `.bin` 计算每槽余量。7 号板由构建脚本直接执行校验。
 
-`arduino-cli compile` 没有 `-D` 选项，所有宏都必须走 `--build-property compiler.{cpp,c}.extra_flags`。
-在 Arduino IDE 里则把同样的宏写进 `HexWallet.ino` 旁边的 `build_opt.h`。
-
-P4 无屏版将最后一个命令的目标改为 `esp32p4`，仍使用 6 号板。CI 完整构建 S3 显示、S3 无屏、P4 电子纸、P4 无屏四种组合。无屏版的 BOOT 引脚按目标选择：S3 为 GPIO0，P4 为 GPIO35；不同接线可显式定义 `HEXWALLET_PIN_USER_BUTTON`。
+`arduino-cli compile` 通过 `--build-property compiler.{cpp,c}.extra_flags` 传递宏定义。使用 Arduino IDE 时，将相同参数写入 `HexWallet.ino` 同目录下的 `build_opt.h`。
 
 显示版命令同时启用 PSRAM：P4 使用 `PSRAM=enabled`，1 号 S3 AMOLED 使用 `PSRAM=opi`。P4 的 RGB565 完整帧需要 75,776 字节；板级分配器优先把显示缓冲放入 PSRAM，保留内部 RAM 给任务栈等用途。不能仅凭编译器的静态 RAM 统计判断运行时余量；实机仍需确认 PSRAM 初始化、最小空闲堆和任务栈高水位。无屏配置不依赖 PSRAM。
 
@@ -80,7 +94,7 @@ U7 空焊时，ESP32-P4 仍可从 USB ROM 下载并运行内部 SRAM 诊断。�
 
 出厂镜像在 NVS、NVS 密钥和旧 SPIFFS 的位置也有填充字节，适用于空板。使用旧表的 32 MiB 板迁移时应保留这三个分区，在一次维护操作中分别写入 `0x2000` 的引导程序、`0x8000` 的分区表、`0xe000` 的 OTA 初始化数据和 `0x10000` 的应用。旧版第二槽从 `0x1f0000` 开始，仅 OTA 更新应用无法完成布局迁移。已启用安全启动或加密的设备须使用其配置对应的升级流程。迁移后的常规 OTA 只写非活动应用槽。若币种数据文件尚不存在，钱包读取旧 NVS 代币表，下次修改时写入 LittleFS。挂载失败时，仅在逐字节确认整个分区均已擦除后才会自动格式化。
 
-`partitions/hexwallet-16mb-ota.csv` 是 16 MB 布局，含恢复镜像和两个 5 MB OTA 槽：
+独立的 `partitions/hexwallet-16mb-ota.csv` 恢复布局使用与 S3 AMOLED 配置不同的写入偏移。
 
 | 分区 | 偏移 | 大小 |
 | --- | --- | --- |
@@ -91,23 +105,20 @@ U7 空焊时，ESP32-P4 仍可从 USB ROM 下载并运行内部 SRAM 诊断。�
 | ota_1 | 0x820000 | 5 MiB |
 | storage（spiffs） | 0xD20000 | 2.875 MiB |
 
-ESP32 core 只认 sketch 根目录的 `partitions.csv`，不认 `partitions/` 子目录。编发布镜像前先复制：
-
-```powershell
-Copy-Item partitions\hexwallet-16mb-ota.csv partitions.csv
-```
-
-同时在构建和上传的 FQBN 中设置 `FlashSize=16M`。不要在 8 MB 模组上用这张表。根目录存在 `partitions.csv` 时，它会覆盖菜单选择的分区；需要回到本页的 4 MB 构建时，先将该文件移出 sketch 根目录。
+Arduino 会优先采用工程根目录的 `partitions.csv`。编译标准配置时应将该文件移出根目录。Arduino 默认将 OTA 初始化数据写入 `0xe000`，将应用写入 `0x10000`，因此恢复布局需要单独的烧录流程。
 
 ## 刷机
 
 7 号板的 ROM 下载和首启日志使用 3.3 V UART0。将 USB 转串口适配器的 RX 接板上 `TX`（GPIO37），TX 接板上 `RX`（GPIO38），并共地。主 PCB 的 `USB1` 数据线接 GPIO22/23。首次连接可在 ROM 下载模式执行 `esptool --chip esp32p4 --port COMx chip-id` 和 `esptool --chip esp32p4 --port COMx flash-id`，核对硅片修订及 Flash 容量后再选择镜像。
 
+1 号板先用 `esptool --chip esp32s3 --port COM7 flash-id` 确认 Flash 容量为 16 MiB。上传时使用编译 S3 显示版所用的 Arduino 核心和已通过校验的构建目录。将 `COM7` 替换为实际端口。
+
 ```powershell
-arduino-cli upload -p COM7 --fqbn esp32:esp32:esp32s3:PartitionScheme=min_spiffs,PSRAM=opi .
+arduino-cli upload -p COM7 --fqbn esp32:esp32:esp32s3:FlashSize=16M,PartitionScheme=app3M_fat9M_16MB,PSRAM=opi `
+  --build-path build/ci-s3-display .
 ```
 
-这个上传命令对应上面的 S3 显示版。上传其他配置时使用与其编译命令完全一致的 FQBN 和构建产物。
+从 `min_spiffs` 迁移时，第二个应用槽从 `0x1f0000` 移到 `0x310000`，文件系统由 SPIFFS 改为 FAT。迁移前应保留 NVS 并备份文件系统数据。引导程序、分区表、OTA 初始化数据和应用须一并更新，仅通过 OTA 更新应用无法改变分区表。
 
 UART 参数为 115200 8N1。使用预编译 SDK 的 7 号板会报告 `INFO diagnostic CLI only; protected credential storage unavailable`。凭据存储可用且初始化成功时，固件报告 `HexWallet authenticated CLI ready; use help`。此时认证服务已就绪，会话仍处于锁定状态。
 

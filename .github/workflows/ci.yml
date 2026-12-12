@@ -20,7 +20,8 @@ concurrency:
 env:
   ESP32_CORE_VERSION: 3.3.10
   ARDUINO_CLI_VERSION: 1.5.1
-  ARDUINO_CLI_BASE: https://github.com/arduino/arduino-cli/releases/download/v1.5.1
+  ARDUINO_CLI_WINDOWS_SHA256: fabe42e0eb04d00e776a66178299ff95a46c623dbc260f997e58fd514853dd40
+  ARDUINO_CLI_LINUX_SHA256: 28a8e119c498a25607821c36cb2dc49e8463941b261a0d99091baa7bc692dd2b
 
 jobs:
   host-tests:
@@ -32,31 +33,25 @@ jobs:
         working-directory: HexWallet
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: HexWallet
+          persist-credentials: false
 
       - name: Install arduino-cli ${{ env.ARDUINO_CLI_VERSION }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $asset = "arduino-cli_${{ env.ARDUINO_CLI_VERSION }}_Windows_64bit.zip"
-          $url   = "${{ env.ARDUINO_CLI_BASE }}/$asset"
+          $asset = "arduino-cli_${env:ARDUINO_CLI_VERSION}_Windows_64bit.zip"
+          $url   = "https://github.com/arduino/arduino-cli/releases/download/v$env:ARDUINO_CLI_VERSION/$asset"
           $zip   = Join-Path $env:RUNNER_TEMP $asset
           $dst   = Join-Path $env:RUNNER_TEMP 'arduino-cli'
           $bin   = Join-Path $env:RUNNER_TEMP 'bin'
-          $deadline = (Get-Date).AddMinutes(3)
-          $downloaded = $false
-          do {
-            try {
-              Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
-              $downloaded = $true
-            } catch {
-              Write-Warning "download failed: $($_.Exception.Message); retrying"
-              Start-Sleep -Seconds 5
-            }
-          } while (-not $downloaded -and (Get-Date) -lt $deadline)
-          if (-not $downloaded) { throw "failed to download $url" }
+          curl.exe -fsSL --retry 5 --retry-all-errors --max-time 120 --retry-max-time 180 -o $zip $url
+          if ($LASTEXITCODE) { throw "Failed to download $url" }
+          if ((Get-FileHash -Algorithm SHA256 $zip).Hash -ne $env:ARDUINO_CLI_WINDOWS_SHA256) {
+            throw "Arduino CLI checksum mismatch for $asset"
+          }
           Expand-Archive -Path $zip -DestinationPath $dst -Force
           New-Item -ItemType Directory -Force -Path $bin | Out-Null
           Move-Item -Force (Join-Path $dst 'arduino-cli.exe') (Join-Path $bin 'arduino-cli.exe')
@@ -100,16 +95,18 @@ jobs:
           powershell -ExecutionPolicy Bypass -File tests/host/build_chain_native.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
+          package-manager-cache: false
 
       - name: Check out Zcash reference serialization and signature digests
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: zcash/zcash-test-vectors
           ref: 78321beacb0e0477e33cd002b56585a107c2708c
           path: HexWallet/build/ledger-tests/zcash-reference
+          persist-credentials: false
 
       - name: Compare phone transaction review and broadcast with independent SDKs
         shell: pwsh
@@ -162,7 +159,7 @@ jobs:
           python tests/host/solana_ledger_check.py build/chain-native/Release/chain_probe.exe --deployed-swaps
 
       - name: Check out Beam reference sources
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: BeamMW/beam
           ref: 90a8be3ba2bed3e3adac748867658e9381b3f462
@@ -175,7 +172,7 @@ jobs:
             wallet/core
 
       - name: Check out Beam's pinned secp256k1
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: BeamMW/secp256k1
           ref: 3ac4050e7bf914c59677c22aa4b9dba95cc40944
@@ -252,11 +249,12 @@ jobs:
 
 
       - name: Checkout pinned NXP transport headers
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: NXP/plug-and-trust
           ref: 7102413e0457d3dfa4fc4be686ca8ec50bd9f5e2
           path: HexWallet/build/nxp-plug-and-trust
+          persist-credentials: false
 
       - name: SE051 transport fault tests and P4 compilation
         shell: pwsh
@@ -309,7 +307,7 @@ jobs:
         run: |
           # The in-tree QR self-test can only prove the encoder and its reader
           # agree; a transposed format-information half is self-consistent and
-          # unscannable. This compares all 160 version/level/mask matrices with
+          # unscannable. This compares all 320 version/level/mask matrices with
           # nayuki/QR-Code-generator at a pinned commit.
           powershell -ExecutionPolicy Bypass -File tests/host/qr_cross_check.ps1
 
@@ -337,24 +335,33 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { profile: s3-display, target: esp32s3, board: 1, psram: opi }
-          - { profile: s3-headless, target: esp32s3, board: 6, psram: disabled }
-          - { profile: p4-display, target: esp32p4, board: 7, psram: enabled }
-          - { profile: p4-headless, target: esp32p4, board: 6, psram: disabled }
+          - profile: s3-display
+            board: 1
+            fqbn: esp32:esp32:esp32s3:FlashSize=16M,PartitionScheme=app3M_fat9M_16MB,PSRAM=opi
+          - profile: s3-headless
+            board: 6
+            fqbn: esp32:esp32:esp32s3:FlashSize=4M,PartitionScheme=min_spiffs,PSRAM=disabled
+          - profile: p4-display
+            board: 7  # build_p4_board.ps1 selects the PCB revision and partition table.
+          - profile: p4-headless
+            board: 6
+            fqbn: esp32:esp32:esp32p4:FlashSize=4M,PartitionScheme=min_spiffs,PSRAM=disabled
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: HexWallet
+          persist-credentials: false
 
       - name: Install arduino-cli ${{ env.ARDUINO_CLI_VERSION }}
         run: |
           set -euo pipefail
-          # The arduino-cli install.sh refuses to create $BINDIR itself; on a
-          # fresh runner ~/bin does not exist, so create it first.
+          asset="arduino-cli_${ARDUINO_CLI_VERSION}_Linux_64bit.tar.gz"
+          curl -fsSL --retry 5 --retry-all-errors --max-time 120 --retry-max-time 180 -o "$RUNNER_TEMP/$asset" \
+            "https://github.com/arduino/arduino-cli/releases/download/v$ARDUINO_CLI_VERSION/$asset"
+          echo "$ARDUINO_CLI_LINUX_SHA256  $RUNNER_TEMP/$asset" | sha256sum --check -
           mkdir -p "$HOME/bin"
-          export BINDIR="$HOME/bin"
-          curl -fsSL --retry 5 --retry-all-errors https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | sh -s "$ARDUINO_CLI_VERSION"
+          tar -xzf "$RUNNER_TEMP/$asset" -C "$HOME/bin" arduino-cli
           "$HOME/bin/arduino-cli" version
 
       - name: Install ESP32 core ${{ env.DEVICE_CORE_VERSION }}
@@ -365,7 +372,8 @@ jobs:
           arduino-cli core update-index
           arduino-cli core install esp32:esp32@${{ env.DEVICE_CORE_VERSION }}
 
-      - name: Install LVGL 9 (required by the sketch)
+      - name: Install LVGL 9 for the display
+        if: matrix.board != 6
         run: |
           mkdir -p "$HOME/Arduino/libraries"
           cd "$HOME/Arduino/libraries"
@@ -374,20 +382,28 @@ jobs:
           test "$(git -C lvgl rev-parse HEAD)" = "85aa60d18b3d5e5588d7b247abf90198f07c8a63"
 
       - name: Apply reviewed LVGL callback ABI fix
+        if: matrix.board != 6
         run: pwsh -File tools/prepare_lvgl.ps1 -Directory "$HOME/Arduino/libraries/lvgl"
 
       - name: Compile and link selected board profile
         if: matrix.board != 7
         run: |
+          set -euo pipefail
           export PATH="$HOME/bin:$PATH"
-          # LV_CONF_INCLUDE_SIMPLE makes lvgl pick up lv_conf.h from the
-          # sketch root (which arduino-cli puts on the include path); without
-          # it LVGL falls back to its built-in defaults and the UI widgets
-          # (list, textarea, keyboard, ...) are not compiled in.
-          arduino-cli compile --fqbn esp32:esp32:${{ matrix.target }}:PartitionScheme=min_spiffs,PSRAM=${{ matrix.psram }} --library "$HOME/Arduino/libraries/lvgl" \
-            --build-property "compiler.cpp.extra_flags=-DLV_CONF_INCLUDE_SIMPLE -DHEXWALLET_BOARD=${{ matrix.board }}" \
-            --build-property "compiler.c.extra_flags=-DLV_CONF_INCLUDE_SIMPLE -DHEXWALLET_BOARD=${{ matrix.board }}" \
-            .
+          flags="-DHEXWALLET_BOARD=${{ matrix.board }}"
+          libraries=()
+          if [[ '${{ matrix.board }}' != 6 ]]; then
+            flags="-DLV_CONF_INCLUDE_SIMPLE $flags"
+            libraries+=(--library "$HOME/Arduino/libraries/lvgl")
+          fi
+          arduino-cli compile --fqbn '${{ matrix.fqbn }}' --build-path 'build/ci-${{ matrix.profile }}' \
+            "${libraries[@]}" --build-property "compiler.cpp.extra_flags=$flags" \
+            --build-property "compiler.c.extra_flags=$flags" .
+
+      - name: Verify flash layout and both OTA slots
+        if: matrix.board != 7
+        run: python3 tools/check_esp32_image.py build/ci-${{ matrix.profile }} ${{ matrix.profile }}
+
       - name: Compile the production PCB layout for P4 v3
         if: matrix.board == 7
         shell: pwsh

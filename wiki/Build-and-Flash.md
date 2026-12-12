@@ -9,11 +9,13 @@
 | arduino-cli | 1.5.1 |
 | esp32 core | 3.3.13 for board 7, 3.3.10 for the other profiles |
 | LVGL | 9.5.0 (`v9.5.0`) |
-| Python | 3.x for the Board 7 image check, generators and host tests |
+| Python | 3.8+ for image checks, Python 3 for generators and host tests |
 | Visual Studio 2022 C++ tools | host test suite (MSVC `cl.exe`) |
 | mbedTLS | 3.6.5 checkout in `build/chain-mbedtls` for the native chain tests |
 
 ```powershell
+$env:ARDUINO_BOARD_MANAGER_ADDITIONAL_URLS = 'https://espressif.github.io/arduino-esp32/package_esp32_index.json'
+arduino-cli core update-index
 arduino-cli core install esp32:esp32@3.3.10
 git clone --depth 1 --branch v9.5.0 https://github.com/lvgl/lvgl.git "$HOME/Arduino/libraries/lvgl"
 powershell -ExecutionPolicy Bypass -File tools/prepare_lvgl.ps1 -Directory "$HOME/Arduino/libraries/lvgl"
@@ -23,35 +25,48 @@ The preparation script fixes five LVGL 9.5.0 mask callbacks whose function signa
 
 ## Compile
 
-Display wallet (board 1, the default):
+### S3 AMOLED (board 1)
+
+The default S3 profile targets the [LilyGO T-Display-S3 AMOLED](https://github.com/Xinyuan-LilyGO/LilyGo-AMOLED-Series/blob/1f2f3fb67c646e1f8c5184a1640a4f1acc27d6f4/README.MD) with 16 MiB flash and 8 MiB OPI PSRAM. The manufacturer's `app3M_fat9M_16MB` layout provides two 3 MiB application slots at `0x10000` and `0x310000`. The display firmware exceeds the 1,966,080-byte slots in `min_spiffs`.
 
 ```powershell
-arduino-cli compile --fqbn esp32:esp32:esp32s3:PartitionScheme=min_spiffs,PSRAM=opi `
-  --library "$HOME/Arduino/libraries/lvgl" `
-  --build-property compiler.cpp.extra_flags=-DLV_CONF_INCLUDE_SIMPLE `
-  --build-property compiler.c.extra_flags=-DLV_CONF_INCLUDE_SIMPLE .
+arduino-cli compile --fqbn esp32:esp32:esp32s3:FlashSize=16M,PartitionScheme=app3M_fat9M_16MB,PSRAM=opi `
+  --build-path build/ci-s3-display --library "$HOME/Arduino/libraries/lvgl" `
+  --build-property "compiler.cpp.extra_flags=-DLV_CONF_INCLUDE_SIMPLE -DHEXWALLET_BOARD=1" `
+  --build-property "compiler.c.extra_flags=-DLV_CONF_INCLUDE_SIMPLE -DHEXWALLET_BOARD=1" .
+if ($LASTEXITCODE) { throw 'S3 display build failed' }
+python tools/check_esp32_image.py build/ci-s3-display s3-display
 ```
 
-P4 e-paper wallet (board 7 must be selected explicitly on `esp32p4`):
+### Headless CLI (board 6)
+
+Both headless builds use 4 MiB flash, two `min_spiffs` slots and no PSRAM. They require no LVGL installation.
+
+```powershell
+arduino-cli compile --fqbn esp32:esp32:esp32s3:FlashSize=4M,PartitionScheme=min_spiffs,PSRAM=disabled `
+  --build-path build/ci-s3-headless `
+  --build-property compiler.cpp.extra_flags=-DHEXWALLET_BOARD=6 `
+  --build-property compiler.c.extra_flags=-DHEXWALLET_BOARD=6 .
+if ($LASTEXITCODE) { throw 'S3 headless build failed' }
+python tools/check_esp32_image.py build/ci-s3-headless s3-headless
+```
+
+For P4 headless, replace `esp32s3` with `esp32p4` and every `s3-headless` with `p4-headless`. The BOOT input defaults to GPIO0 on S3 and GPIO35 on P4. Different wiring requires an explicit `HEXWALLET_PIN_USER_BUTTON` override.
+
+### P4 e-paper (board 7)
 
 ```powershell
 arduino-cli core install esp32:esp32@3.3.13
 ./tools/build_p4_board.ps1
 ```
 
-Headless CLI (no LVGL, no panel):
+### Build checks
 
-```powershell
-arduino-cli compile --fqbn esp32:esp32:esp32s3:PartitionScheme=min_spiffs `
-  --build-property compiler.cpp.extra_flags=-DHEXWALLET_BOARD=6 `
-  --build-property compiler.c.extra_flags=-DHEXWALLET_BOARD=6 .
-```
+CI verifies the chip and flash headers, binary partition table, both OTA slots, image digests and merged component offsets for all four profiles. The Actions summary reports free space using the complete application `.bin`, including headers and padding. Board 7 runs the checks inside its build script.
 
 `arduino-cli compile` has no `-D` option; every define goes through `--build-property
 compiler.{cpp,c}.extra_flags`. In the Arduino IDE, put the same flags in `build_opt.h` next to
 `HexWallet.ino` instead.
-
-For P4 headless, change the last command's target to `esp32p4` and retain board 6. CI builds all four S3/P4 display/headless combinations. The headless BOOT input defaults to GPIO0 on S3 and GPIO35 on P4; different wiring requires an explicit `HEXWALLET_PIN_USER_BUTTON` override.
 
 The three flags that matter most:
 
@@ -81,7 +96,7 @@ Display builds also enable PSRAM: `PSRAM=enabled` for P4 and `PSRAM=opi` for the
 
 These commands retain the core's UART serial configuration. For a CLI over the chip's native USB port, add `CDCOnBoot=cdc` to both build and upload FQBNs and select `USBMode` for the actual controller. A successful UART build does not enable native USB CDC.
 
-`partitions/hexwallet-16mb-ota.csv` is a 16 MB layout with a recovery image and two 5 MB OTA slots:
+The separate `partitions/hexwallet-16mb-ota.csv` recovery layout uses different programming offsets from the S3 AMOLED profile.
 
 | Partition | Offset | Size |
 | --- | --- | --- |
@@ -92,24 +107,20 @@ These commands retain the core's UART serial configuration. For a CLI over the c
 | ota_1 | 0x820000 | 5 MiB |
 | storage (spiffs) | 0xD20000 | 2.875 MiB |
 
-The ESP32 core looks for `partitions.csv` in the sketch root, not in `partitions/`. Copy the layout
-you want before compiling a release image:
-
-```powershell
-Copy-Item partitions\hexwallet-16mb-ota.csv partitions.csv
-```
-
-Also set `FlashSize=16M` in both build and upload FQBNs. Do not use this table on an 8 MB module. A root-level `partitions.csv` overrides the menu's partition selection; move it out of the sketch root before returning to the 4 MB builds documented here.
+A root-level `partitions.csv` overrides the Arduino menu selection. Keep it outside the sketch root for the standard profiles. The recovery layout requires a dedicated programming procedure because the stock Arduino recipe writes OTA data at `0xe000` and the application at `0x10000`.
 
 ## Flash
 
 Use a 3.3 V UART0 adapter for board 7 ROM downloads and boot logs. Connect adapter RX to board `TX` (GPIO37), adapter TX to board `RX` (GPIO38), and join the grounds. The primary PCB routes the `USB1` data lines to GPIO22/23. In ROM download mode, `esptool --chip esp32p4 --port COMx chip-id` and `esptool --chip esp32p4 --port COMx flash-id` identify the silicon and flash before image selection.
 
+For board 1, confirm 16 MiB flash with `esptool --chip esp32s3 --port COM7 flash-id`. Use the same Arduino core and verified build directory as the S3 display compile above. Replace `COM7` with the device port.
+
 ```powershell
-arduino-cli upload -p COM7 --fqbn esp32:esp32:esp32s3:PartitionScheme=min_spiffs,PSRAM=opi .
+arduino-cli upload -p COM7 --fqbn esp32:esp32:esp32s3:FlashSize=16M,PartitionScheme=app3M_fat9M_16MB,PSRAM=opi `
+  --build-path build/ci-s3-display .
 ```
 
-This upload command matches the S3 display build above. For another profile, use exactly the same FQBN and artifacts as its compile command.
+Migration from `min_spiffs` moves the second slot from `0x1f0000` to `0x310000` and replaces SPIFFS with FAT. Preserve NVS and back up any filesystem data before migrating. Update the bootloader, partition table, OTA initialization data and application together. An app-only OTA cannot change the partition table.
 
 Use 115200 baud, 8N1 for UART. The stock Board 7 build reports `INFO diagnostic CLI only; protected credential storage unavailable`. Builds with accessible credential storage report `HexWallet authenticated CLI ready; use help` after successful initialization. This message indicates that the authentication service is ready. The session starts locked.
 

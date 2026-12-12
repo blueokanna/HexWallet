@@ -35,7 +35,9 @@ Host tests cover all five BIP39 lengths in English, Simplified Chinese and Tradi
 
 ## Build and validation
 
-Run these PowerShell commands from the repository root with Git, Arduino CLI and Python 3 installed. The build uses an isolated Arduino data directory and the repository's LVGL patch.
+For the [S3 AMOLED and headless builds](wiki/Build-and-Flash.md#compile), use Arduino-ESP32 3.3.10. The T-Display-S3 AMOLED profile uses 16 MiB flash with two 3 MiB OTA slots. Both headless profiles retain the 4 MiB layout.
+
+For the P4 e-paper board, run these PowerShell commands from the repository root with Git, Arduino CLI and Python 3.8+ installed. The build uses an isolated Arduino data directory and the repository's LVGL patch. On Windows, a long SDK path can prevent GCC from finding `bits/c++config.h`. In that case, choose a short data directory such as `D:\hw-sdk` before installing the core.
 
 ```powershell
 $env:ARDUINO_DIRECTORIES_DATA = Join-Path $PWD 'build/arduino-data'
