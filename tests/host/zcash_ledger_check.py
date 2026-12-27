@@ -37,7 +37,8 @@ NU6 = 4
 "NU6.1" = 5
 "NU6.2" = 6
 "NU6.3" = 7
-NU7 = 105
+NU7 = 104
+NU8 = 105
 [rpc]
 listen_addr = "127.0.0.1:{port}"
 enable_cookie_auth = false
@@ -56,7 +57,7 @@ def check(probe, network, daemon):
     if network not in ('zer', 'zec'):
         raise ValueError('Expected zer or zec')
     v5 = network == 'zec'
-    branch = 0x77190ad9 if v5 else 0x7361707a
+    branch = 0x42e13092 if v5 else 0x7361707a
     keys = [bytes.fromhex(fixture_key(133 if v5 else 323, i)[2:]) for i in (3, 4)]
     key_hash = hash160(keys[0])
     p2pkh = b'\x76\xa9\x14' + key_hash + b'\x88\xac'

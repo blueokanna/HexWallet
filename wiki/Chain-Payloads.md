@@ -118,7 +118,7 @@ Phone and serial reviews show each output address, script type and amount. Amoun
 "ZEC4" | "ZEC5"
 u32 branch_id
 u32 unsigned_transaction_size
-unsigned NU7 v5 transaction bytes    (every scriptSig must be empty)
+unsigned NU8 v5 transaction bytes    (every scriptSig must be empty)
 u8  input_count                      (must equal the transaction's vin count)
 input_count * {
       u64 value, u8 script_size + scriptPubKey,
@@ -129,7 +129,7 @@ input_count * {
 
 `ZEC4` cannot carry a P2SH prevout. `ZEC5` adds exactly one redeem record per input; the device
 re-hashes it against the t3 address and accepts only a single-key `CHECKSIG` script. The payload
-must end after the last input record. Use `0x77190ad9` in both branch fields. `zec sign <code>` returns the signed v5 transaction and its ZIP-244 `txid` in RPC display order. [ZIP 259](https://zips.z.cash/zip-0259) · [ZIP 244](https://zips.z.cash/zip-0244)
+must end after the last input record. Use `0x42e13092` (NU8) in both branch fields. `zec sign <code>` returns the signed v5 transaction and its ZIP-244 `txid` in RPC display order. [ZIP 259](https://zips.z.cash/zip-0259) · [ZIP 244](https://zips.z.cash/zip-0244)
 
 ## CryptoNote (Monero)
 

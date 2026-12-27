@@ -171,21 +171,24 @@ def check(probe, network, coin, branch):
 
 
 if __name__ == '__main__':
-    # Mined in Zcash mainnet block 3,599,999. Preserve the explorer's wire
-    # bytes to exercise the RPC byte order with inputs unrelated to the test wallet.
-    # https://api.blockchair.com/zcash/raw/transaction/a9ea32f8c7d3b60b06621133b5af8c9f108e44198035e8e7cdc4017c74cc02f2
-    confirmed_txid = 'a9ea32f8c7d3b60b06621133b5af8c9f108e44198035e8e7cdc4017c74cc02f2'
+    # Mined in Zcash mainnet block 3,706,853, after NU8. Raw bytes from lightwalletd
+    # (GetTransaction); exercises the RPC byte order with inputs unrelated to the test wallet.
+    confirmed_txid = '6042e21e38ab33697492f800805a0ad7fb89fa29f5e6ee3267831521a475e4b7'
     confirmed_wire = (
-        '050000800a27a726d90a1977000000000000000001002d172b23eac96e3959c2fe'
-        'f23ab4deb2da68c0a2bd0484c76df6824e129ec3000000006b483045022100ca8e'
-        'f20a20dd4f1bfb54676fd2d4bab5546004c9daeab4289757b3e2ef534de1022054'
-        '2818ab1f9e24d630460612ddbf9d26c2b2de320ab8d2482d8e43e65966f8a701'
-        '2102ca835793e826901bc82038759608c9de10b0af0b1d7f5b71b9b6a27af833'
-        '006bffffffff0240420f000000000017a914341f30aad1726b2837eceb485a217e17'
-        '27fb43178734637e03000000001976a9145c2d3b1b77e352045d8e0beee89e37e7'
-        'c4e9d31e88ac000000')
+        '050000800a27a7269230e142d98f38005c90380002cd411a72cb2e28a41b316fc8'
+        'd4b2f4efa23daea0c00e8f442afda5f55c48a610010000006a47304402207aa336'
+        'c0d01438b37009ca487181b7d0d4e8508683ffcc6ee9746640533bb15202201182'
+        '0daba673a9621849a145f41da679856ca7de77be27c5d0da007c6c102dcc012103'
+        '706796259a62753fcee3a3ee16258178a56564d8ce00bf011f1f9b5aba094405fe'
+        'ffffff9a711a5f66a1bcd12a1587fca7b14da80ecc7f43ab29e5dbada4deed9c18'
+        '769b000000006b483045022100c1f5bf1b77c5e9145d1fde70d05d716a47b94a47'
+        '71340fe8963f40aacf98800a022043b3e8585a96ce479018204249f298d2e07c6e'
+        'e86ba2a7ba5be9416cc533c9e9012103dd8c9b0985dffc2e866acdad935165200d'
+        'c3e0c5ce7cdd3d65eed10931dd82b5feffffff0200e1f505000000001976a91490'
+        '90d542ab9c9c478431bf48589f26a2f55944af88ac21430f00000000001976a914'
+        '65c94d8d665589f2bc2c79322623ce245e141e1788ac000000')
     assert subprocess.check_output([sys.argv[1], 'zec-v5-txid', confirmed_wire], text=True).strip() == confirmed_txid
-    print(f'Zcash mainnet block 3599999 txid={confirmed_txid}')
+    print(f'Zcash mainnet block 3706853 txid={confirmed_txid}')
     check_historical_signatures(sys.argv[1])
-    check(sys.argv[1], 'zec', 133, 0x77190ad9)
+    check(sys.argv[1], 'zec', 133, 0x42e13092)
     check(sys.argv[1], 'zer', 323, 0x7361707a)

@@ -492,7 +492,7 @@ P2SH 多签花费（设备只持有一把钥匙）。
 
 Zcash mainnet activated NU7 at height 3,543,405 and retired every v4 transaction.
 For `coin_id=zec`, phone-link kind `4` takes a transparent v5 transaction with
-version group `0x26a7270a` and consensus branch `0x77190ad9`. The branch must
+version group `0x26a7270a` and consensus branch `0x42e13092` (NU8, height 3,685,000). The branch must
 match in the envelope and the transaction header. The device derives coin type
 133, reviews t1/t3 outputs and returns the signed v5 wire bytes. The empty Sapling
 and Orchard bundles encode as three zero counts. The transparent supply cap is
@@ -560,7 +560,7 @@ transactions produced by the public-key fixture in commit `06597624`. The refere
 independently derives the child key, computes ZIP-243, signs with ethers and compares all
 245 P2PKH bytes and 247 P2SH-P2PK bytes. The current ZEC phone path rejects both historical requests.
 
-`tests/host/zcash_ledger_check.py <chain_probe> zec <zebrad>` checks ZEC NU7 with Zebra
+`tests/host/zcash_ledger_check.py <chain_probe> zec <zebrad>` checks ZEC NU8 with Zebra
 v7.1.0. Run it with `zer <zerod>` for ZERO v4. Both use the same Python and Node reference
 dependencies as the byte comparisons. ZERO v4.0.0 needs the three official Sapling/Sprout
 parameter files in its platform's `ZcashParams` directory. Each test starts a private regtest

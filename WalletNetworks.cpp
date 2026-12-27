@@ -294,7 +294,7 @@ namespace hexwallet
       sizeof(kNetworkSigningPolicies) / sizeof(kNetworkSigningPolicies[0]);
 
   const ZcashNetworkPolicy kZcashNetworkPolicies[] = {
-      {"zec", 0x77190ad9, 21000000ULL * 100000000ULL}, // ZIP 259, NU7
+      {"zec", 0x42e13092, 21000000ULL * 100000000ULL}, // ZIP 280, NU8
       {"zer", 0x7361707a, 17000000ULL * 100000000ULL},
   };
 
@@ -805,7 +805,7 @@ namespace hexwallet
         monero->cryptonote_subaddress_prefix != 42 ||
         zcash == nullptr || zcash->encoding != AddressEncoding::ZcashTransparent ||
         zcash->alt_p2pkh_version != 0x1cb8 || zcash->alt_p2sh_version != 0x1cbd ||
-        zcash_policy == nullptr || zcash_policy->branch_id != 0x77190ad9 ||
+        zcash_policy == nullptr || zcash_policy->branch_id != 0x42e13092 ||
         zero == nullptr || zero->encoding != AddressEncoding::ZcashTransparent ||
         zero->alt_p2pkh_version != 0x1cb8 || zero->alt_p2sh_version != 0x1cbd ||
         zero->derivation_coin_type != 323 || zero_policy == nullptr ||

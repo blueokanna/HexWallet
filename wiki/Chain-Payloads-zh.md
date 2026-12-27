@@ -115,7 +115,7 @@ output_count * { u64 value, u16 script_version, u8 script_size + script }
 "ZEC4" | "ZEC5"
 u32 branch_id
 u32 unsigned_transaction_size
-未签名 NU7 v5 交易字节      （每个 scriptSig 必须为空）
+未签名 NU8 v5 交易字节      （每个 scriptSig 必须为空）
 u8  input_count             （必须等于交易的 vin 数量）
 input_count * {
       u64 value, u8 script_size + scriptPubKey,
@@ -125,7 +125,7 @@ input_count * {
 ```
 
 `ZEC4` 不能携带 P2SH prevout。`ZEC5` 给每个输入恰好加一条 redeem 记录；设备会用 t3 地址重新哈希它，
-并且只接受单钥 `CHECKSIG` 脚本。载荷必须在最后一个输入记录之后结束。载荷与交易头的分支 ID 均为 `0x77190ad9`。`zec sign <code>` 返回已签名 v5 交易，以及按节点 RPC 显示顺序编码的 ZIP-244 `txid`。[ZIP 259](https://zips.z.cash/zip-0259) · [ZIP 244](https://zips.z.cash/zip-0244)
+并且只接受单钥 `CHECKSIG` 脚本。载荷必须在最后一个输入记录之后结束。载荷与交易头的分支 ID 均为 `0x42e13092`（NU8）。`zec sign <code>` 返回已签名 v5 交易，以及按节点 RPC 显示顺序编码的 ZIP-244 `txid`。[ZIP 259](https://zips.z.cash/zip-0259) · [ZIP 244](https://zips.z.cash/zip-0244)
 
 ## CryptoNote（Monero）
 
