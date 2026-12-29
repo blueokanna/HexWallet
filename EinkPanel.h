@@ -15,8 +15,8 @@ namespace hexwallet {
 // Mono uses 1 bit/pixel, 1=black; the driver inverts for panel RAM.
 // FourColor uses 2 bits/pixel in palette order black/white/red/yellow, wire
 // codes 00/01/11/10. Both formats are MSB-first.
-// SSD1680 supports mode-2 OTP. E029A01 uses full-refresh OTP and can use a
-// panel-specific 30-byte differential LUT. A failed transfer invalidates the
+// SSD1680 supports mode-2 OTP. E029A01 uses full-refresh OTP only.
+// A failed transfer invalidates the
 // panel state, including the retained image used for differential updates.
 
 struct EinkRect {
@@ -82,6 +82,7 @@ struct EinkBus {
   void (*delay_ms)(void *context, uint32_t milliseconds);
   // Continue the current RAM command without issuing a new command byte.
   bool (*data)(void *context, const uint8_t *data, size_t size);
+  uint32_t (*now_ms)(void *context);
 };
 
 struct EinkPanelConfig {
@@ -94,8 +95,7 @@ struct EinkPanelConfig {
   uint8_t palette[4];
   // Optional SSD1680 complete waveform setting: 159 bytes, that is the 153 LUT
   // bytes of section 6.7 followed by EOPT, VGH, VSH1, VSH2, VSL and VCOM.
-  // For the E029A01 family, supply exactly 30 bytes for register 0x32 or
-  // leave null for full refresh only. FourColor takes no partial LUT.
+  // E029A01 and FourColor reject all partial LUTs.
   const uint8_t *partial_lut;
   size_t partial_lut_size;
   // BUSY timeout. A panel that never releases BUSY is a hardware fault and the
@@ -146,15 +146,14 @@ class EinkPanel {
   // Transport/init failures, including the reason begin() or wake() failed.
   EinkRefreshResult last_error() const { return last_error_; }
   bool partial_supported() const {
-    return (stats_.initialised || sleeping_) &&
-           (config_.controller == EinkController::Ssd1680 || config_.partial_lut != nullptr);
+    return (stats_.initialised || sleeping_) && config_.controller == EinkController::Ssd1680;
   }
   EinkColorMode color_mode() const { return config_.color; }
   size_t frame_bytes() const {
     return eink_frame_bytes(config_.width, config_.height, config_.color);
   }
   bool full_refresh_due() const {
-    return stats_.partials_since_full >= config_.partial_budget;
+    return partial_supported() && stats_.partials_since_full >= config_.partial_budget;
   }
   const EinkPanelConfig &config() const { return config_; }
 
@@ -163,7 +162,7 @@ class EinkPanel {
   EinkRefreshResult wait_refresh_cycle(uint32_t timeout_ms);
   EinkRefreshResult activate_mono(uint8_t update, uint32_t timeout_ms);
   bool command(uint8_t command, const uint8_t *data, size_t size);
-   bool data(const uint8_t *bytes, size_t size);
+  bool data(const uint8_t *bytes, size_t size);
   EinkRefreshResult prepare_partial_update();
   bool push_window(const uint8_t *bitmap, size_t size, const EinkRect &window,
                    uint8_t ram_command = 0x24);

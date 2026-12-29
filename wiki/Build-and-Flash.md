@@ -57,16 +57,14 @@ For P4 headless, replace `esp32s3` with `esp32p4` and every `s3-headless` with `
 
 ```powershell
 arduino-cli core install esp32:esp32@3.3.13
-./tools/build_p4_board.ps1
+./tools/build_p4_board.ps1 -FlashSizeMiB 8 -UsbSerialJtag -E029A01N16C355
 ```
 
 ### Build checks
 
 CI verifies the chip and flash headers, binary partition table, both OTA slots, image digests and merged component offsets for all four profiles. The Actions summary reports free space using the complete application `.bin`, including headers and padding. Board 7 runs the checks inside its build script.
 
-`arduino-cli compile` has no `-D` option; every define goes through `--build-property
-compiler.{cpp,c}.extra_flags`. In the Arduino IDE, put the same flags in `build_opt.h` next to
-`HexWallet.ino` instead.
+The S3 and headless profiles pass preprocessor definitions through `--build-property compiler.{cpp,c}.extra_flags` or the Arduino IDE's `build_opt.h`. Use `tools/build_p4_board.ps1` for Board 7. It also configures the partition hook, image recipes and `--wrap=nvs_flash_init` linker option.
 
 The three flags that matter most:
 
@@ -82,19 +80,24 @@ Select the Board 7 partition table by installed NOR capacity, then select the pa
 
 | Configuration | `tools/build_p4_board.ps1` arguments | Output directory |
 | --- | --- | --- |
-| 32 MiB, SSD1680, UART | `-FlashSizeMiB 32` | `build/hexwallet-p4-v3` |
-| 8 MiB, SSD1680, UART | `-FlashSizeMiB 8` | `build/hexwallet-p4-v3-8mb` |
+| 32 MiB, SSD1680, UART | `-FlashSizeMiB 32 -Ssd1680` | `build/hexwallet-p4-v3` |
+| 8 MiB, SSD1680, UART | `-FlashSizeMiB 8 -Ssd1680` | `build/hexwallet-p4-v3-8mb` |
+| 8 MiB, HINK-E029A01, UART | `-FlashSizeMiB 8 -HinkE029A01` | `build/hexwallet-p4-v3-8mb-hink` |
 | 8 MiB, N16, USB Serial/JTAG | `-FlashSizeMiB 8 -UsbSerialJtag -E029A01N16C355` | `build/hexwallet-p4-v3-8mb-usb-n16c355` |
 
 Both layouts produce an 8,388,608-byte factory image for address zero. The OTA slots at `0x10000` and `0x410000` each hold 3,932,160 bytes. LittleFS occupies 128 KiB at `0x7d0000` on the 8 MiB board and 24 MiB at `0x800000` on the 32 MiB board. The stock SDK produces a diagnostic image with credential provisioning disabled.
 
-With U7 unpopulated, the P4 ROM can still load a diagnostic into internal SRAM over USB. Persistent boot of the wallet image requires external flash. See the [SRAM probe](../tools/p4_ram_probe/README.md) for P4 v3.1–v3.99.
+The 32 MB in ESP32-P4NRW32X denotes in-package PSRAM. Determine U7 capacity from the fitted part and a stable ROM `flash-id` result. The script requires a capacity and one panel, uses DIO at 80 MHz and checks both image headers for P4 v3.1–v3.99. Run `python tools/check_p4_image.py build/hexwallet-p4-v3-8mb-usb-n16c355 8` to repeat the local checks. The final argument is the external capacity in MiB.
+
+Before Arduino initializes NVS, `P4Storage.cpp` checks the NOR ID, physical and configured sizes, seven partition descriptors and the running OTA slot. It suppresses Arduino's automatic NVS erase on incompatible or full storage. A failed check, a missing startup hook or unavailable PSRAM stops wallet startup. Preserve the original data and diagnose the logged failure before any write. The merged image also overwrites the entire 8 MiB board's LittleFS volume.
+
+The ROM needs power at U7 before the application can run. On the [recorded rev A assembly](validation#com6-bring-up), U1 pad 74 feeds U7 and pad 73 feeds the PSRAM inputs. USB-assisted startup has been observed. Independent cold boot still needs electrical verification. `start_p4_board7_usb.ps1` checks the recorded chip identity and trim before changing volatile LDO fields. It is specific to that unit. A wired USB Serial/JTAG connection can load the [SRAM probe](../tools/p4_ram_probe/README.md) even with U7 absent.
 
 The factory image includes padding over NVS, its keys and the legacy SPIFFS volume. Use it on blank hardware. For an existing 32 MiB board using the older table, preserve these partitions and use the individual bootloader at `0x2000`, table at `0x8000`, OTA initialization data at `0xe000` and application at `0x10000` together in a maintenance session. The old second slot starts at `0x1f0000` and an app-only OTA cannot migrate the table. Secure-boot or encrypted devices need their provisioning-specific update procedure. Once migrated, an ordinary OTA writes the inactive app slot. The token store reads the existing NVS table when no asset file exists, then commits subsequent changes to LittleFS. A volume that fails to mount is formatted automatically only if every byte is erased.
 
 Display builds also enable PSRAM: `PSRAM=enabled` for P4 and `PSRAM=opi` for the board 1 S3 AMOLED. The P4 RGB565 frame requires 75,776 bytes; the board allocator prefers PSRAM for display buffers, preserving internal RAM for task stacks and other allocations. Static RAM usage from the linker is not a runtime heap budget. Verify PSRAM initialization, minimum free heap and task stack high-water marks on the board. Headless configurations do not require PSRAM.
 
-These commands retain the core's UART serial configuration. For a CLI over the chip's native USB port, add `CDCOnBoot=cdc` to both build and upload FQBNs and select `USBMode` for the actual controller. A successful UART build does not enable native USB CDC.
+The COM6 command selects USB Serial/JTAG with `-UsbSerialJtag`. Omit that switch for the original rev A UART0 wiring. For other boards using native USB, set `CDCOnBoot=cdc` in both build and upload FQBNs and select `USBMode` for the fitted controller.
 
 The separate `partitions/hexwallet-16mb-ota.csv` recovery layout uses different programming offsets from the S3 AMOLED profile.
 

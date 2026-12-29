@@ -12,7 +12,7 @@ Original screenshot, 1034 × 407; missing local file: `Review-Chain-Scope.png`.
 
 | Item | Current evidence and limits |
 | --- | --- |
-| Zcash | Transparent NU7 v5 payments use ZIP-244. Zebra 7.1.0 confirmed two regtest payments at heights 106 and 107, including a transaction spending P2PKH and a single-key P2SH `CHECKSIG` output together. Shielded pools, JoinSplit and other redeem scripts remain outside the adapter. [Receipts](validation) |
+| Zcash | Zebra 8.0.1 confirmed NU8 v5/ZIP-244 payments at private regtest heights 106 and 107. The second spent P2PKH and single-key P2SH-P2PK outputs together. The adapter excludes shielded pools, Unified Addresses, JoinSplit and other redeem scripts. [Receipts](validation) · [Address tests](Testing#zcash-and-zero) |
 | Peercoin | The `ppc` profile encodes P2PKH addresses. Dedicated sighash tests cover v1/v2 `nTime` and v3. A production signing policy, device review and node receipts remain open. |
 | Ethereum unknown calldata | `evm_parse_for_review()` tries structured review first. Supported opaque payloads display the target, raw data, Keccak-256 and maximum fee. The native call value does not bound token movements or permissions. [Phone protocol](Phone-Link) |
 | TRON | The adapter handles owner-authorized native, TRC-10 and registered TRC-20 transfers. NFTs, batches, multiple contracts and other permission IDs still need signing support. |

@@ -1,9 +1,30 @@
-param([Parameter(Mandatory)][string]$Port, [switch]$SecureElementOnly)
+param([Parameter(Mandatory)][string]$Port, [switch]$SecureElementOnly,
+      [switch]$ButtonsOnly, [ValidateRange(1,300)][int]$Seconds = 30)
 $ErrorActionPreference = 'Stop'
+if ($SecureElementOnly -and $ButtonsOnly) { throw 'Select a single SRAM probe mode.' }
 $serial = [IO.Ports.SerialPort]::new($Port, 115200)
 try {
   $serial.WriteTimeout = 500
   $serial.Open()
+  if ($ButtonsOnly) {
+    $serial.ReadTimeout = 500
+    $elapsed = [Diagnostics.Stopwatch]::StartNew()
+    $seen = $false
+    $serial.Write('k')
+    while ($elapsed.Elapsed.TotalSeconds -lt $Seconds) {
+      try { $line = $serial.ReadLine().TrimEnd() }
+      catch [TimeoutException] {
+        if (!$seen) { $serial.Write('k') }
+        continue
+      }
+      if ($line -match '^KEYS GPIO30/31/32/33/35 pressed=[01]{5}$') {
+        $seen = $true
+        Write-Output $line
+      }
+    }
+    if (!$seen) { throw 'No button samples. Reload the SRAM probe before changing modes.' }
+    return
+  }
   $deadline = [DateTime]::UtcNow.AddSeconds(6)
   $answer = ''
   do {

@@ -24,8 +24,10 @@ static constexpr int simulated_busy_active = LOW;
 static constexpr int simulated_busy_active = HEXWALLET_EPD_BUSY_ACTIVE_LEVEL;
 #endif
 static bool spi_available, in_transaction, invalid_spi;
+static uint8_t pin_modes[64];
+static unsigned panel_cs_enabled;
 static bool reset_enabled_low;
-static unsigned nfc_bytes, panel_bytes;
+static unsigned nfc_bytes, panel_bytes, lut_writes;
 static unsigned bus_starts;
 static uint32_t spi_clock;
 static uint32_t activated_at;
@@ -56,6 +58,7 @@ uint8_t nfc_test_transfer(uint8_t value) {
     ++panel_bytes;
     invalid_spi |= !pin_low[HEXWALLET_EPD_PIN_DC];
     current_panel_command = value;
+    if (value == 0x32) ++lut_writes;
     if (value == 0x24) panel_ram_write.clear();
     if (value == 0x20 && pin_low[HEXWALLET_EPD_PIN_DC] && !ignore_refresh) {
       panel_activated = true;
@@ -87,7 +90,12 @@ void delay(uint32_t ms) { test_now += ms; }
 void delayMicroseconds(uint32_t) {}
 void pinMode(uint8_t pin, uint8_t mode) {
 #ifdef HEXWALLET_SHARED_SPI_TEST
-  if (pin == HEXWALLET_EPD_PIN_RST && mode == OUTPUT && pin_low[pin]) reset_enabled_low = true;
+  pin_modes[pin] = mode;
+  if (pin == HEXWALLET_EPD_PIN_CS && mode == OUTPUT) ++panel_cs_enabled;
+  if ((pin == HEXWALLET_EPD_PIN_RST || pin == HEXWALLET_EPD_PIN_CS || pin == HEXWALLET_NFC_PIN_CS) &&
+      mode == OUTPUT && pin_low[pin]) reset_enabled_low = true;
+  if (pin == HEXWALLET_EPD_PIN_BUSY)
+    invalid_spi |= mode != (simulated_busy_active == LOW ? INPUT_PULLDOWN : INPUT_PULLUP);
 #else
   (void)pin; (void)mode;
 #endif
@@ -120,7 +128,6 @@ int digitalRead(uint8_t pin) {
 int analogReadMilliVolts(uint8_t) { return 1900; }
 void *ps_malloc(size_t size) { return malloc(size); }
 namespace hexwallet {
-bool se051_transport_in_use() { return false; }
 void secure_zero(void *out, size_t size) { memset(out, 0, size); }
 }
 
@@ -139,16 +146,56 @@ int main(int argc, char **argv) {
 #if HEXWALLET_BOARD == HEXWALLET_BOARD_ESP32P4_EINK
   CHECK(run_eink_panel_self_tests());
   CHECK(run_camera_port_self_tests());
+  {
+    Wire1Lease session;
+    CHECK(session && board_secure_element_probe() == SecureElementProbeState::Busy);
+    CHECK(board_camera_probe() == CameraProbeState::NotConfigured);
+  }
+  CHECK(board_secure_element_probe() == SecureElementProbeState::PresentUnverified);
+  pin_low[HEXWALLET_PIN_USER_BUTTON] = true;
+  CHECK(!board_user_button_pressed());
+  test_now += 4000;
+  CHECK(!board_user_button_pressed());
+  pin_low[HEXWALLET_PIN_USER_BUTTON] = false;
+  CHECK(!board_user_button_pressed());
+  test_now += 30;
+  CHECK(!board_user_button_pressed());
+  pin_low[HEXWALLET_PIN_USER_BUTTON] = true;
+  CHECK(!board_user_button_pressed());
+  test_now += 30;
+  CHECK(board_user_button_pressed());
+  pin_low[HEXWALLET_PIN_USER_BUTTON] = false;
+  CHECK(!board_user_button_pressed());
+  ButtonFilter filter;
+  CHECK(!filter.sample(0, UINT32_MAX-20) && !filter.sample(0, 5) && !filter.blocked());
+  CHECK(!filter.sample(8, 7) && filter.sample(8, 32) == 8);
+  CHECK(!filter.sample(10, 33) && !filter.sample(8, 34) && !filter.sample(8, 900));
+  CHECK(!filter.sample(0, 901) && !filter.sample(8, 902) && filter.blocked());
+  CHECK(!filter.sample(0, 905) && !filter.sample(0, 930) && !filter.blocked());
+  CHECK(!filter.sample(2, 931) && !filter.sample(8, 940) && filter.blocked());
   touch_data[0] = 0x92;
   touch_data[1] = 0x81;
+  {
+    Wire1Lease camera;
+    CameraInfo id{};
+    CHECK(board_camera_probe(camera, &id) == CameraProbeState::PresentUnverified);
+    CHECK(id.chip_id == 0x9281 && board_secure_element_probe() == SecureElementProbeState::Busy);
+  }
+  touch_index = 0;
   CHECK(board_camera_probe() == CameraProbeState::PresentUnverified);
   pin_low[HEXWALLET_EPD_PIN_BUSY] = simulated_busy_active == HIGH;
   pin_low[HEXWALLET_EPD_PIN_RST] = true; // Power-on value of the output latch.
+  pin_low[HEXWALLET_EPD_PIN_CS] = pin_low[HEXWALLET_NFC_PIN_CS] = true;
 #endif
   CHECK(!lv_is_initialized());
 #ifdef HEXWALLET_SHARED_SPI_TEST
   pin_low[HEXWALLET_NFC_PIN_IRQ] = true;
   auto no_apdu = [](const uint8_t *, size_t, uint8_t *, size_t) -> size_t { return 0; };
+  stuck_cs_pin = HEXWALLET_EPD_PIN_CS;
+  stuck_cs_level = LOW;
+  CHECK(!board_shared_spi_begin() && pin_modes[HEXWALLET_EPD_PIN_CS] == INPUT_PULLUP);
+  CHECK(!board_shared_spi_begin() && panel_cs_enabled == 1);
+  stuck_cs_pin = -1;
   CHECK(!nfc_port_begin(no_apdu, []{}) && nfc_port_state() == NfcPortState::InitFailed);
   CHECK(!board_display_init());
   spi_available = true;
@@ -198,10 +245,22 @@ int main(int argc, char **argv) {
 
   // Red and blue both pack to black. Redrawing either consumes no waveform.
   CHECK(s_epd_native.stats().full_refreshes == 1 && s_epd_native.stats().partial_refreshes == 0);
-  const bool has_partial = HEXWALLET_EPD_PROFILE != 3;
+  const bool has_partial = HEXWALLET_EPD_PROFILE == 0 || HEXWALLET_EPD_PROFILE == 2;
   CHECK(board_partial_refresh_supported() == has_partial);
   lv_obj_set_style_bg_color(patch, lv_color_white(), 0);
   for (int i = 0; i < 5; ++i) { lv_obj_invalidate(screen); pump(40); }
+  CHECK(!board_display_review_ready() && s_epd_native.stats().full_refreshes == 1 &&
+        s_epd_native.stats().partial_refreshes == 0);
+  CHECK(s_frame_packed);
+  // A new invalidation during the minimum interval must replace the cached
+  // frame, including when the pixels return to their last displayed value.
+  lv_obj_set_style_bg_color(patch, lv_color_black(), 0);
+  pump();
+  CHECK(board_display_review_ready() && !s_frame_packed && !s_eink_dirty);
+  lv_obj_set_style_bg_color(patch, lv_color_white(), 0);
+  pump();
+  pump(ui_policy().eink_min_refresh_ms);
+  CHECK(lut_writes == 0);
   CHECK(s_epd_native.stats().partial_refreshes == (has_partial ? 1U : 0U) &&
         s_epd_native.stats().full_refreshes == (has_partial ? 1U : 2U));
   CHECK((s_eink_bw[45 * 16 + 2] & 0x02) == 0); // logical (45,105) = native (22,45)
@@ -213,18 +272,6 @@ int main(int argc, char **argv) {
     CHECK((panel_ram_write[45 * 16 + 2] & 0x02) != 0);
     CHECK((panel_ram_write[45 * 16 + 2] & 0x80) == 0);
   }
-#if HEXWALLET_EPD_PROFILE == 4
-  // Toggle the same 10x10 logical patch without sleeping. Inspect the bytes
-  // sent to the second RAM bank as well as the partial/full refresh counts.
-  const auto white_patch = panel_ram_write;
-  CHECK(white_patch.size() == 20 && (white_patch[10] & 0x82) == 0x02);
-  lv_obj_set_style_bg_color(patch, lv_color_black(), 0); pump(); pump(160);
-  CHECK(s_epd_native.stats().partial_refreshes == 2 && panel_ram_write.size() == white_patch.size());
-  for (const auto value : panel_ram_write) CHECK(value == 0);
-  lv_obj_set_style_bg_color(patch, lv_color_white(), 0); pump(); pump(160);
-  CHECK(board_display_review_ready() && s_epd_native.stats().full_refreshes == 1 &&
-        s_epd_native.stats().partial_refreshes == 3 && panel_ram_write == white_patch);
-#endif
   // A controller that fails to answer CORE_RESET must release the shared bus.
   CHECK(!nfc_port_begin(no_apdu, []{}) && nfc_bytes > 0 && !in_transaction && !invalid_spi);
   const unsigned previous_panel_bytes = panel_bytes;
@@ -239,7 +286,7 @@ int main(int argc, char **argv) {
   CHECK(!s_epd_native.sleeping() && s_epd_native.stats().full_refreshes == (has_partial ? 2U : 3U) && board_display_review_ready());
   CHECK(panel_bytes > previous_panel_bytes && !in_transaction && !invalid_spi);
   s_test_defer_refresh = true;
-  lv_obj_set_style_bg_color(patch, lv_color_white(), 0); pump(); pump(160);
+  lv_obj_set_style_bg_color(patch, lv_color_white(), 0); pump(); pump(900);
   CHECK(s_panel_job.load() == PanelJob::Running && !board_display_review_ready());
   const uint8_t reset_packet[] = {0x20,0,1,0};
   CHECK(spi_write_packet(reset_packet, sizeof(reset_packet)) && !in_transaction && !invalid_spi && bus_starts == 1);
@@ -247,7 +294,7 @@ int main(int argc, char **argv) {
   refresh_panel_frame(); pump();
   CHECK(!board_display_review_ready()); // The previous frame cannot approve the new page.
   s_test_defer_refresh = false;
-  lv_obj_set_style_bg_color(patch, lv_color_black(), 0); pump(); pump(160);
+  lv_obj_set_style_bg_color(patch, lv_color_black(), 0); pump(); pump(900);
   CHECK(board_display_review_ready());
 
   CHECK(g_keypad != nullptr && lv_indev_get_type(g_keypad) == LV_INDEV_TYPE_KEYPAD);
@@ -262,9 +309,17 @@ int main(int argc, char **argv) {
   pin_low[HEXWALLET_PIN_BUTTON_2] = false; pump(); pump();
   CHECK(lv_group_get_focused(lv_group_get_default()) == second);
   CHECK(button_key(1) == LV_KEY_ESC && button_key(4) == LV_KEY_PREV);
+  CHECK(button_key(2) == LV_KEY_NEXT && button_key(8) == LV_KEY_ENTER);
+  // A press first sampled on a pending frame cannot turn into a click when
+  // that frame completes during the debounce interval.
+  CHECK(!board_display_review_ready());
+  pin_low[30] = true; pump(900); pump();
+  pin_low[30] = false; pump(); pump();
+  CHECK(!clicks && board_display_review_ready());
   pin_low[30] = true; pump(); pump();
   pin_low[30] = false; pump(); pump();
   CHECK(clicks == 1);
+  pump(900); pump(160);
   pin_low[30] = true; pump(); pump();
   board_display_prepare_review();
   pin_low[30] = false; pump(); pump();
@@ -276,10 +331,27 @@ int main(int argc, char **argv) {
   pin_low[30] = false; pump(); pump();
   CHECK(clicks == 1); // NEXT+ENTER followed by releasing NEXT is not a click.
   lv_group_focus_obj(second);
+  lv_obj_invalidate(screen); pump(); pump(900);
+  CHECK(board_display_review_ready());
   pin_low[30] = true; pump(); pump();
   pin_low[30] = false; pump(); pump();
   CHECK(clicks == 2);
 
+  // Exercise a misaligned source spanning two FIFO blocks and a one-byte tail
+  // while the driver still owns the pins and BUSY is idle.
+  alignas(4) uint8_t source[130];
+  for (size_t i = 0; i < sizeof(source); ++i) source[i] = static_cast<uint8_t>(i * 37);
+  CHECK(epd_write_command(nullptr, 0x24, source + 1, 129));
+  CHECK(!invalid_spi && panel_ram_write.size() == 129 &&
+        memcmp(panel_ram_write.data(), source + 1, 129) == 0);
+
+  fail_on_deselect = true;
+  const uint8_t parameter = 0x03;
+  const auto before_deselect = panel_bytes;
+  CHECK(!epd_write_command(nullptr, 0x11, &parameter, 1) && !in_transaction);
+  CHECK(panel_bytes == before_deselect + 1); // No parameter clocks after failed release.
+  fail_on_deselect = false;
+  stuck_cs_pin = -1;
   release_display();
   // Both failed reset levels must stop before SPI commands and block approval.
   const unsigned bytes_before_reset_fault = panel_bytes;
@@ -289,8 +361,12 @@ int main(int argc, char **argv) {
     CHECK(s_epd_native.last_error() == EinkRefreshResult::ResetFault);
     CHECK(panel_bytes == bytes_before_reset_fault);
     CHECK(s_eink_bw == nullptr && g_draw_buf == nullptr && g_display == nullptr);
+    CHECK(!s_epd_pins_active);
   }
   reset_stuck = -1;
+  stuck_cs_pin = HEXWALLET_EPD_PIN_DC;
+  stuck_cs_level = HIGH;
+  CHECK(!board_display_init() && panel_bytes == bytes_before_reset_fault && !in_transaction);
   stuck_cs_pin = HEXWALLET_EPD_PIN_CS;
   stuck_cs_level = HIGH;
   CHECK(!board_display_init() && !board_display_review_ready());
@@ -299,24 +375,23 @@ int main(int argc, char **argv) {
   stuck_cs_pin = HEXWALLET_NFC_PIN_CS;
   stuck_cs_level = LOW;
   CHECK(!board_display_init() && panel_bytes == bytes_before_reset_fault && !in_transaction);
+  CHECK(pin_modes[HEXWALLET_NFC_PIN_CS] == INPUT_PULLUP);
   const unsigned nfc_before_cs_fault = nfc_bytes;
   stuck_cs_level = HIGH;
   CHECK(!spi_write_packet(reset_packet, sizeof(reset_packet)) && !in_transaction);
+  CHECK(pin_modes[HEXWALLET_NFC_PIN_CS] == OUTPUT);
   stuck_cs_pin = HEXWALLET_EPD_PIN_CS;
   stuck_cs_level = LOW;
   pin_low[HEXWALLET_NFC_PIN_IRQ] = false;
   uint8_t header[3];
   size_t length = sizeof(header);
   CHECK(!spi_read_packet(header, sizeof(header), &length, 0) && length == 0 && !in_transaction);
+  CHECK(pin_modes[HEXWALLET_EPD_PIN_CS] == INPUT_PULLUP);
   CHECK(nfc_bytes == nfc_before_cs_fault);
   pin_low[HEXWALLET_NFC_PIN_IRQ] = true;
   stuck_cs_pin = -1;
-  fail_on_deselect = true;
-  const uint8_t parameter = 0x03;
   CHECK(!epd_write_command(nullptr, 0x11, &parameter, 1) && !in_transaction);
-  CHECK(panel_bytes == bytes_before_reset_fault + 1); // No parameter clocks after failed release.
-  fail_on_deselect = false;
-  stuck_cs_pin = -1;
+  CHECK(panel_bytes == bytes_before_reset_fault); // Released controls cannot clock data.
   pin_low[HEXWALLET_EPD_PIN_BUSY] = HEXWALLET_EPD_BUSY_ACTIVE_LEVEL == LOW;
   CHECK(!board_display_init() && !board_display_review_ready());
   CHECK(s_epd_native.last_error() == EinkRefreshResult::BusyTimeout);
@@ -332,8 +407,18 @@ int main(int argc, char **argv) {
   CHECK(clicks == 2); // A held key during recovery must also be released first.
   ignore_refresh = true;
   lv_obj_set_style_bg_color(lv_screen_active(), lv_color_black(), 0);
-  pump(); pump(160);
+  pump(); pump(900);
   CHECK(!board_display_operational() && !board_display_review_ready());
+  CHECK(!s_epd_pins_active && !in_transaction);
+  ignore_refresh = false;
+  CHECK(board_display_init());
+  pump(); pump();
+  CHECK(board_display_review_ready());
+  pin_low[HEXWALLET_EPD_PIN_BUSY] = simulated_busy_active == LOW;
+  const auto before_sleep = panel_bytes;
+  pump(kPanelIdleSleepMs);
+  CHECK(!board_display_review_ready() && !board_display_operational() && !s_epd_pins_active);
+  CHECK(panel_bytes == before_sleep && s_epd_native.last_error() == EinkRefreshResult::BusyTimeout);
   puts("P4 display lifecycle, frame changes, reset/BUSY faults, buttons and retry: PASS");
 #else
   CHECK(panel_orientation == 0x00); // No axis exchange for 240 x 536 portrait.
@@ -369,14 +454,6 @@ int main(int argc, char **argv) {
 #endif
   release_display();
   CHECK(lv_display_get_default() == nullptr && lv_group_get_default() == nullptr);
-#ifdef HEXWALLET_SHARED_SPI_TEST
-  // Exercise a misaligned source spanning two FIFO blocks and a one-byte tail.
-  alignas(4) uint8_t source[130];
-  for (size_t i = 0; i < sizeof(source); ++i) source[i] = static_cast<uint8_t>(i * 37);
-  CHECK(epd_write_command(nullptr, 0x24, source + 1, 129));
-  CHECK(!invalid_spi && panel_ram_write.size() == 129 &&
-        memcmp(panel_ram_write.data(), source + 1, 129) == 0);
-#endif
   lv_deinit();
   return 0;
 }

@@ -1400,11 +1400,12 @@ void handle_wallet_custody(char *arguments) {
       plan_key_custody(*entry.network, active_secure_element_profile());
   const SecureElementProbeState probe = board_secure_element_probe();
   Serial.print("secure-element-probe=");
-  Serial.print(probe == SecureElementProbeState::NotConfigured
-                   ? "not-configured"
-                   : (probe == SecureElementProbeState::NoResponse
-                          ? "no-response"
-                          : "present-unverified"));
+  switch (probe) {
+    case SecureElementProbeState::NotConfigured: Serial.print("not-configured"); break;
+    case SecureElementProbeState::NoResponse: Serial.print("no-response"); break;
+    case SecureElementProbeState::Busy: Serial.print("bus-busy"); break;
+    case SecureElementProbeState::PresentUnverified: Serial.print("present-unverified"); break;
+  }
   Serial.print(" secure-element=");
   Serial.print(active_secure_element_profile().name);
   Serial.print(" network=");

@@ -1,0 +1,2 @@
+#pragma once
+enum { ESP_ERR_NVS_NO_FREE_PAGES = 3, ESP_ERR_NVS_NEW_VERSION_FOUND };

@@ -7,8 +7,9 @@ Copyright (c) 2024-2027 Blueokanna and HyphenTeam. Distributed under the terms i
 
 E029A01 reference partial waveform
 ----------------------------------
-The 30-byte table in WalletBoardPort.cpp comes from Waveshare's e-Paper
-Arduino/epd2in9/epd2in9.cpp (lut_partial_update).
+Earlier versions of WalletBoardPort.cpp used the 30-byte table from Waveshare's
+e-Paper Arduino/epd2in9/epd2in9.cpp (lut_partial_update). The current E029A01
+driver uses the panel's OTP full refresh only.
 
 Copyright (C) Waveshare, September 9 2017.
 

@@ -112,13 +112,15 @@ Phone and serial reviews show each output address, script type and amount. Amoun
 
 ## Zcash
 
-`zec inspect <payload-hex>` accepts two magics, `ZEC4` and `ZEC5`; integers little-endian:
+`zec inspect <payload-hex>` and phone `BEGIN_SIGN` (`zec`, kind `4`) accept the following little-endian envelope. `ZEC4` and `ZEC5` select the input metadata layout. Both require a **transparent v5** transaction for ZEC.
+
+[NU8](https://zips.z.cash/zip-0280) activated at mainnet height 3,685,000. The envelope and the [v5 header](https://zips.z.cash/zip-0225) must both contain `0x42e13092` (wire bytes `92 30 e1 42`). The transaction starts with `05 00 00 80 0a 27 a7 26 92 30 e1 42`. An old branch in either or both places fails before approval. Rebuild stale requests for the active network.
 
 ```text
 "ZEC4" | "ZEC5"
 u32 branch_id
 u32 unsigned_transaction_size
-unsigned NU7 v5 transaction bytes    (every scriptSig must be empty)
+unsigned NU8 v5 transaction bytes    (every scriptSig must be empty)
 u8  input_count                      (must equal the transaction's vin count)
 input_count * {
       u64 value, u8 script_size + scriptPubKey,
@@ -127,9 +129,12 @@ input_count * {
     }
 ```
 
-`ZEC4` cannot carry a P2SH prevout. `ZEC5` adds exactly one redeem record per input; the device
-re-hashes it against the t3 address and accepts only a single-key `CHECKSIG` script. The payload
-must end after the last input record. Use `0x77190ad9` in both branch fields. `zec sign <code>` returns the signed v5 transaction and its ZIP-244 `txid` in RPC display order. [ZIP 259](https://zips.z.cash/zip-0259) · [ZIP 244](https://zips.z.cash/zip-0244)
+- `ZEC4` accepts only P2PKH inputs. `ZEC5` includes one redeem length per input. For P2SH the script must be `21 <33-byte compressed public key> ac` and its HASH160 must equal the prevout's script hash. The signer derives and verifies every input key at `m/44'/133'/account'/change/address_index`. Use `change=0` for receiving and `1` for change. Account and index must each be below `2^31`.
+- Supply the actual previous output amount in zatoshis and the exact `scriptPubKey` for each input, in transaction order. The offline device computes the fee from those records. The phone must verify them against the intended chain and check the expiry height. End the envelope after the last record.
+- The transaction is limited to 4,096 bytes, 8 inputs and 16 review rows. Each output and each P2SH input takes one row. Outputs may pay `t1` or `t3`. The device refuses incomplete reviews, multisig inputs, shielded bundles and trailing bytes.
+- At signing, the device rechecks the original envelope hash and derives every displayed destination from its script. `zec sign <code>` returns the signed bytes and the [ZIP-244](https://zips.z.cash/zip-0244) `txid` in RPC display order. Phone `RESULT` returns the signed bytes. The ZIP-244 `txid` stays the same after signing.
+
+ZERO uses `zer` with kind `4`, coin type `323`, v4/ZIP-243 and envelope branch `0x7361707a`. Its v4 header has no branch field. [Network parameters and tests](chain-protocols#zcash-zec-and-zero-zer)
 
 ## CryptoNote (Monero)
 

@@ -5,6 +5,7 @@
 #include <string.h>
 #include "WalletConfig.h"
 #include "WalletBoardPins.h"
+#include "WalletSharedI2c.h"
 #ifndef T1oI2C
 #error "Build NXP SDK with T1oI2C"
 #endif
@@ -27,9 +28,8 @@ namespace
   static_assert(kAddress > 0 && kAddress < 0x78, "Expected 7-bit SE address");
   struct PortState
   {
-    bool opened;
     bool poisoned;
-    uintptr_t owner;
+    std::atomic<uintptr_t> owner{0};
   };
   PortState port{};
   uintptr_t current_task()
@@ -43,8 +43,9 @@ namespace
   bool valid(void *context, unsigned char bus, unsigned char address)
   {
     // NXP passes 0x90 (8-bit). Wire takes 0x48 (7-bit).
-    return context == &port && port.opened && !port.poisoned &&
-           port.owner == current_task() && bus == I2C_BUS_0 &&
+    const auto task = current_task();
+    return context == &port && task && port.owner.load() == task &&
+           !port.poisoned && bus == I2C_BUS_0 &&
            address == static_cast<unsigned char>(kAddress << 1);
   }
   void wipe(uint8_t *buffer, size_t length)
@@ -56,38 +57,48 @@ namespace
 }
 namespace hexwallet
 {
-  bool se051_transport_in_use() { return port.opened; }
+  bool se051_transport_in_use() { return port.owner.load() != 0; }
 }
 extern "C" i2c_error_t axI2CInit(void **context, const char *device)
 {
   if (context == nullptr)
     return I2C_FAILED;
   *context = nullptr;
-  if (port.opened || (device != nullptr && strcmp(device, "se051") != 0))
+  hexwallet::Wire1Lease bus;
+  const auto task = current_task();
+  if (!bus || !task || (device != nullptr && strcmp(device, "se051") != 0))
     return I2C_FAILED;
+#ifdef HEXWALLET_SE051_ISO7816_RST_N
+  if (!hexwallet::hold_iso7816_reset(HEXWALLET_SE051_ISO7816_RST_N)) return I2C_FAILED;
+#endif
   if (Wire1.setBufferSize(kFrameCapacity) < kFrameCapacity)
+  {
+    // Arduino frees the previous buffers before attempting to resize them.
+    // Clear the HAL's started state so the next begin() allocates both again.
+    hexwallet::Wire1Lease::end_bus();
     return I2C_FAILED;
+  }
   if (!Wire1.begin(HEXWALLET_SE051_I2C_SDA, HEXWALLET_SE051_I2C_SCL, 100000))
   {
-    Wire1.end();
+    hexwallet::Wire1Lease::end_bus();
     return I2C_FAILED;
   }
   Wire1.setTimeOut(100);
-#ifdef HEXWALLET_SE051_ISO7816_RST_N
-  pinMode(HEXWALLET_SE051_ISO7816_RST_N, OUTPUT);
-  digitalWrite(HEXWALLET_SE051_ISO7816_RST_N, LOW);
-#endif
-  port = {true, false, current_task()};
+  port.poisoned = false;
+  port.owner.store(task);
+  bus.transfer_to_session();
   *context = &port;
   return I2C_OK;
 }
 extern "C" void axI2CTerm(void *context, int mode)
 {
   (void)mode;
-  if (context != &port || !port.opened || port.owner != current_task())
+  const auto task = current_task();
+  if (context != &port || !task || port.owner.load() != task)
     return;
-  Wire1.end();
-  port = {};
+  hexwallet::Wire1Lease::end_bus();
+  port.owner.store(0);
+  hexwallet::Wire1Lease::release();
 }
 extern "C" i2c_error_t axI2CWrite(void *context, unsigned char bus,
                                   unsigned char address, unsigned char *data, unsigned short length)

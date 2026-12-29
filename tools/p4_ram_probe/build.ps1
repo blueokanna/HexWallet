@@ -1,12 +1,15 @@
 param(
   [Parameter(Mandatory)][string]$EspTools,
   [string]$OutputDirectory,
+  [switch]$Ssd1680,
   [switch]$HinkE029A01,
   [switch]$E029A01N16C355,
   [ValidateSet(0, 1)][int]$EpdBusyActiveLevel
 )
 $ErrorActionPreference = 'Stop'
-if ($HinkE029A01 -and $E029A01N16C355) { throw 'Select one e-paper profile.' }
+$panels = @($Ssd1680, $HinkE029A01, $E029A01N16C355 | Where-Object { $_.IsPresent })
+if ($panels.Count -gt 1) { throw 'Select one e-paper profile.' }
+if (!$panels.Count -and $PSBoundParameters.ContainsKey('EpdBusyActiveLevel')) { throw 'Select a panel before overriding BUSY.' }
 $toolsDir = (Resolve-Path -LiteralPath $EspTools).Path
 $sdk = Join-Path $toolsDir 'esp32p4-libs/3.3.13'
 $compiler = Join-Path $toolsDir 'esp-rv32/2610/bin/riscv32-esp-elf-g++'
@@ -14,6 +17,11 @@ $esptool = Join-Path $toolsDir 'esptool_py/5.3.1/esptool'
 $root = (Resolve-Path "$PSScriptRoot/../..").Path
 $profileFlags = @()
 $variant = 'p4-ram-probe'
+if (!$panels.Count) { $profileFlags += '-DHEXWALLET_PROBE_NO_PANEL=1' }
+if ($Ssd1680) {
+  $profileFlags += '-DHEXWALLET_EPD_PROFILE=0'
+  $variant += '-ssd1680'
+}
 if ($HinkE029A01) {
   $profileFlags += '-DHEXWALLET_EPD_PROFILE=3'
   $variant += '-hink'

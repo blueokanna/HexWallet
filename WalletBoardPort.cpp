@@ -1,6 +1,7 @@
 #include "WalletBoardPort.h"
-#include "Se051ArduinoPort.h"
+#include "WalletSharedI2c.h"
 #include "WalletBoardPins.h"
+#include "WalletButtons.h"
 #include "WalletSharedSpi.h"
 #include "EinkFrame.h"
 #include "SecureElementPort.h"
@@ -383,6 +384,8 @@ namespace hexwallet
 #elif defined(HEXWALLET_HAS_DISPLAY) && defined(HEXWALLET_DISPLAY_KIND_EINK)
 
 #if defined(HEXWALLET_EPD_NATIVE_SSD1680)
+    static bool s_epd_pins_active = false;
+
     static void epd_write_bytes(const uint8_t *bytes, size_t size)
     {
       // Arduino-ESP32 3.3.13 spiWriteNL reads ceil(length / 4) words.
@@ -408,8 +411,18 @@ namespace hexwallet
 
     static bool epd_write_selected(bool is_data, const uint8_t *bytes, size_t size)
     {
+      if (!s_epd_pins_active || !bytes || !size) return false;
+      if (digitalRead(HEXWALLET_EPD_PIN_RST) != HIGH) {
+        pinMode(HEXWALLET_EPD_PIN_RST, INPUT);
+        return false;
+      }
+      if (digitalRead(HEXWALLET_EPD_PIN_BUSY) == HEXWALLET_EPD_BUSY_ACTIVE_LEVEL) return false;
       digitalWrite(HEXWALLET_EPD_PIN_DC, is_data ? HIGH : LOW);
       epd_control_delay();
+      if (digitalRead(HEXWALLET_EPD_PIN_DC) != (is_data ? HIGH : LOW)) {
+        pinMode(HEXWALLET_EPD_PIN_DC, INPUT);
+        return false;
+      }
       if (!board_spi_select(HEXWALLET_EPD_PIN_CS)) return false;
       epd_control_delay();
       if (is_data) epd_write_bytes(bytes, size);
@@ -434,7 +447,8 @@ namespace hexwallet
     {
       const int expected = asserted ? LOW : HIGH;
       digitalWrite(HEXWALLET_EPD_PIN_RST, expected);
-      delay(1);
+      // Limit contention if RES# is shorted. Pulse timing is owned by EinkPanel.
+      delayMicroseconds(10);
       if (digitalRead(HEXWALLET_EPD_PIN_RST) == expected)
         return true;
       pinMode(HEXWALLET_EPD_PIN_RST, INPUT);
@@ -459,8 +473,17 @@ namespace hexwallet
     static void epd_delay(void *, uint32_t milliseconds) { delay(milliseconds); }
 
     static const EinkBus kEpdBus = {nullptr, epd_write_command, epd_set_reset,
-                                    epd_busy, epd_delay, epd_write_data};
+                                    epd_busy, epd_delay, epd_write_data,
+                                    [](void *) -> uint32_t { return millis(); }};
     static EinkPanel s_epd_native;
+
+    static void epd_release_controls()
+    {
+      if (!s_epd_pins_active) return;
+      pinMode(HEXWALLET_EPD_PIN_RST, INPUT);
+      pinMode(HEXWALLET_EPD_PIN_DC, INPUT);
+      s_epd_pins_active = false;
+    }
 #if defined(HEXWALLET_EPD_COLORS) && HEXWALLET_EPD_COLORS >= 4
     constexpr EinkColorMode kEpdColorMode = EinkColorMode::FourColor;
     constexpr uint8_t kEpdConvertDepth = 4;
@@ -472,13 +495,14 @@ namespace hexwallet
     static bool epd_native_init()
     {
       if (!board_shared_spi_begin()) return false;
-      pinMode(HEXWALLET_EPD_PIN_DC, OUTPUT);
-      // Preload inactive RES# before enabling the output. Otherwise the
-      // reset value of the ESP32 output latch adds a low pulse at startup.
-      pinMode(HEXWALLET_EPD_PIN_RST, INPUT);
-      digitalWrite(HEXWALLET_EPD_PIN_RST, HIGH);
-      pinMode(HEXWALLET_EPD_PIN_RST, OUTPUT);
-      pinMode(HEXWALLET_EPD_PIN_BUSY, INPUT);
+      s_epd_pins_active = true;
+      board_output_start(HEXWALLET_EPD_PIN_DC, HIGH);
+      if (digitalRead(HEXWALLET_EPD_PIN_DC) != HIGH) {
+        epd_release_controls();
+        return false;
+      }
+      // An open BUSY wire must inhibit commands, even before the first frame.
+      pinMode(HEXWALLET_EPD_PIN_BUSY, HEXWALLET_EPD_BUSY_ACTIVE_LEVEL ? INPUT_PULLUP : INPUT_PULLDOWN);
       EinkPanelConfig config = {};
       config.width = HEXWALLET_EPD_WIDTH;
       config.height = HEXWALLET_EPD_HEIGHT;
@@ -486,15 +510,7 @@ namespace hexwallet
 #if HEXWALLET_EPD_PROFILE == 3 || HEXWALLET_EPD_PROFILE == 4
       config.controller = EinkController::HinkE029A01;
 #if HEXWALLET_EPD_PROFILE == 4
-      // Waveshare Arduino/epd2in9/epd2in9.cpp, lut_partial_update (V1).
-      // E029A01 family reference; N16C355 optical validation is pending.
-      static constexpr uint8_t kE029A01Partial[] = {
-          0x10, 0x18, 0x18, 0x08, 0x18, 0x18, 0x08, 0x00, 0x00, 0x00,
-          0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-          0x13, 0x14, 0x44, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
-      config.partial_lut = kE029A01Partial;
-      config.partial_lut_size = sizeof(kE029A01Partial);
-      Serial.println("INFO: E029A01N16C355, E029A01 family reference, 2 MHz, OTP full / 30-byte partial");
+      Serial.println("INFO: E029A01N16C355, HINK A/0 sequence, 2 MHz, full refresh only (25 C OTP)");
 #else
       Serial.println("INFO: HINK-E029A01, 2 MHz, mono full refresh (25 C OTP)");
 #endif
@@ -519,9 +535,15 @@ namespace hexwallet
       config.full_timeout_ms = 45000;
       config.partial_timeout_ms = 4000;
       config.partial_budget = 8;
+      // begin_panel() checks high immediately. Keep serial logging and
+      // configuration work out of the interval before that first check.
+      board_output_start(HEXWALLET_EPD_PIN_RST, HIGH);
       const bool ready = s_epd_native.begin(kEpdBus, config);
-      if (!ready && s_epd_native.stats().busy_timeouts)
-        Serial.println("ERR: e-paper BUSY held active during init (GPIO18, FPC pin 9)");
+      if (!ready) {
+        epd_release_controls();
+        if (s_epd_native.stats().busy_timeouts)
+          Serial.println("ERR: e-paper BUSY held active during init (GPIO18, FPC pin 9)");
+      }
       return ready;
     }
 
@@ -623,15 +645,24 @@ namespace hexwallet
     static bool s_eink_dirty = false;
     static uint32_t s_eink_dirty_ms = 0;
 #if defined(HEXWALLET_EPD_NATIVE_SSD1680)
-    static uint8_t *s_last_mono_frame = nullptr;
-    static bool s_have_mono_frame = false;
+    static uint8_t *s_last_frame = nullptr;
+    static bool s_have_frame = false;
+    static bool s_supports_partial = false;
     static EinkDamage s_mono_damage;
     static uint32_t s_last_panel_update_ms = 0;
     constexpr uint32_t kPanelIdleSleepMs = 30000;
-    enum class PanelJob { Idle, Running, Complete, Failed };
+    enum class PanelJob { Idle, Running, Complete, Sleeping, Slept, Failed };
     static std::atomic<PanelJob> s_panel_job{PanelJob::Idle};
     static EinkRect s_panel_window;
     static bool s_panel_partial, s_panel_frame_current;
+    static bool s_frame_packed = false;
+
+    static void put_panel_to_sleep()
+    {
+      const bool ok = s_epd_native.sleep() == EinkRefreshResult::Ok;
+      if (!ok) Serial.println("ERR: e-paper sleep failed");
+      s_panel_job.store(ok ? PanelJob::Slept : PanelJob::Failed, std::memory_order_release);
+    }
 
     static void refresh_panel_frame()
     {
@@ -657,7 +688,9 @@ namespace hexwallet
       for (;;)
       {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        if (s_panel_job.load(std::memory_order_acquire) == PanelJob::Running) refresh_panel_frame();
+        const auto job = s_panel_job.load(std::memory_order_acquire);
+        if (job == PanelJob::Running) refresh_panel_frame();
+        else if (job == PanelJob::Sleeping) put_panel_to_sleep();
       }
     }
 #elif defined(HEXWALLET_SHARED_SPI_TEST)
@@ -666,14 +699,15 @@ namespace hexwallet
 
     static void collect_panel_frame(PanelJob job)
     {
-      if (job == PanelJob::Failed) g_display_ready = false;
-      else
+      if (job == PanelJob::Failed) {
+        epd_release_controls();
+        g_display_ready = false;
+        g_review_frame_pending = true;
+      }
+      else if (job == PanelJob::Complete)
       {
-        if (s_last_mono_frame)
-        {
-          memcpy(s_last_mono_frame, s_eink_bw, s_epd_native.frame_bytes());
-          s_have_mono_frame = true;
-        }
+        memcpy(s_last_frame, s_eink_bw, s_epd_native.frame_bytes());
+        s_have_frame = true;
         s_last_panel_update_ms = millis();
         if (s_panel_frame_current) g_review_frame_pending = false;
       }
@@ -695,16 +729,23 @@ namespace hexwallet
     {
 #if defined(HEXWALLET_EPD_NATIVE_SSD1680)
       const PanelJob job = s_panel_job.load(std::memory_order_acquire);
-      if (job == PanelJob::Running) return;
+      if (job == PanelJob::Running || job == PanelJob::Sleeping) return;
       if (job != PanelJob::Idle)
       {
         collect_panel_frame(job);
         if (!g_display_ready) return;
       }
-      if (!s_eink_dirty && s_have_mono_frame && !s_epd_native.sleeping() &&
-          millis() - s_last_panel_update_ms >= kPanelIdleSleepMs &&
-          s_epd_native.sleep() != EinkRefreshResult::Ok)
-        g_display_ready = false;
+      if (!s_eink_dirty && s_have_frame && !s_epd_native.sleeping() &&
+          millis() - s_last_panel_update_ms >= kPanelIdleSleepMs) {
+        s_panel_job.store(PanelJob::Sleeping, std::memory_order_release);
+#if defined(ARDUINO_ARCH_ESP32)
+        xTaskNotifyGive(s_panel_task);
+#else
+        put_panel_to_sleep();
+        collect_panel_frame(s_panel_job.load(std::memory_order_acquire));
+#endif
+        return;
+      }
 #endif
       if (!s_eink_dirty) return;
       if (
@@ -713,36 +754,40 @@ namespace hexwallet
 #endif
           millis() - s_eink_dirty_ms < 120U)
         return;
-      s_eink_dirty = false;
 #if defined(HEXWALLET_EPD_NATIVE_SSD1680)
       if (s_eink_bw == nullptr || g_draw_buf == nullptr)
         return;
       const auto width = board_display_width(), height = board_display_height();
-      const EinkRect dirty = s_have_mono_frame ? s_mono_damage.bounds() : EinkRect{0, 0, width, height};
-      bool rotated = false;
+      if (!s_frame_packed) {
+        const bool diff_mono = s_have_frame && kEpdColorMode == EinkColorMode::Mono;
+        const EinkRect dirty = diff_mono ? s_mono_damage.bounds() : EinkRect{0, 0, width, height};
+        bool rotated = false;
 #if HEXWALLET_PANEL_PPA
-      if (kEpdConvertDepth == 1) rotated = p4_panel_rotate_mono(g_draw_buf, dirty, s_eink_bw);
+        if (kEpdConvertDepth == 1) rotated = p4_panel_rotate_mono(g_draw_buf, dirty, s_eink_bw);
 #endif
-      if (!rotated && !eink_pack_landscape(g_draw_buf, width, height, dirty, kEpdConvertDepth,
-                               s_eink_bw, s_epd_native.frame_bytes()))
-      {
-        g_display_ready = false;
-        return;
-      }
-      s_mono_damage.reset(width, height);
-      EinkRect window{0, 0, HEXWALLET_EPD_WIDTH, HEXWALLET_EPD_HEIGHT};
-      if (s_have_mono_frame)
-      {
-        window = eink_mono_changes(s_last_mono_frame, s_eink_bw);
-        if (window.width == 0)
-        {
+        if (!rotated && !eink_pack_landscape(g_draw_buf, width, height, dirty, kEpdConvertDepth,
+                                             s_eink_bw, s_epd_native.frame_bytes())) {
+          epd_release_controls();
+          g_display_ready = false;
+          return;
+        }
+        s_mono_damage.reset(width, height);
+        s_panel_window = diff_mono ? eink_mono_changes(s_last_frame, s_eink_bw)
+                                   : EinkRect{0, 0, HEXWALLET_EPD_WIDTH, HEXWALLET_EPD_HEIGHT};
+        if (!s_panel_window.width || (s_have_frame && !diff_mono &&
+            !memcmp(s_last_frame, s_eink_bw, s_epd_native.frame_bytes()))) {
+          s_eink_dirty = false;
           g_review_frame_pending = false;
           return;
         }
+        s_frame_packed = true;
       }
+      if (s_have_frame && uint32_t(millis() - s_last_panel_update_ms) < ui_policy().eink_min_refresh_ms)
+        return;
+      s_frame_packed = false;
+      s_eink_dirty = false;
       s_panel_partial = s_epd_native.partial_supported() &&
-          uint32_t(window.width) * window.height * 100 < uint32_t(kEink29Width) * kEink29Height * 60;
-      s_panel_window = window;
+          uint32_t(s_panel_window.width) * s_panel_window.height * 100 < uint32_t(kEink29Width) * kEink29Height * 60;
       s_panel_frame_current = true;
       s_panel_job.store(PanelJob::Running, std::memory_order_release);
 #if defined(ARDUINO_ARCH_ESP32)
@@ -755,6 +800,7 @@ namespace hexwallet
       collect_panel_frame(s_panel_job.load(std::memory_order_acquire));
 #endif
 #elif HEXWALLET_HAS_GXEPD2 && defined(HEXWALLET_EPD_DRIVER_CLASS)
+      s_eink_dirty = false;
       if (s_eink_bw == nullptr || g_draw_buf == nullptr)
         return;
       eink_convert_frame(g_draw_buf, HEXWALLET_EPD_WIDTH, HEXWALLET_EPD_HEIGHT);
@@ -774,6 +820,7 @@ namespace hexwallet
     static void eink_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
     {
 #if defined(HEXWALLET_EPD_NATIVE_SSD1680)
+      s_frame_packed = false;
       s_panel_frame_current = false;
       if (kEpdColorMode == EinkColorMode::Mono)
         s_mono_damage.add({uint16_t(area->x1), uint16_t(area->y1), uint16_t(area->x2 - area->x1 + 1),
@@ -813,17 +860,8 @@ namespace hexwallet
 // ---------------------------------------------------------------------------
 #if defined(HEXWALLET_PIN_BUTTON_1) && (HEXWALLET_PIN_BUTTON_1 >= 0)
 
-    static constexpr uint32_t kButtonDebounceMs = 25;
-    struct ButtonInputState
-    {
-      uint8_t stable = 0;
-      uint8_t candidate = 0;
-      uint32_t candidate_since = 0;
-      uint32_t held_key = LV_KEY_ENTER;
-      uint8_t held_mask = 0;
-      bool require_release = true;
-    };
-    static ButtonInputState button_input;
+    static ButtonFilter button_input;
+    static uint32_t held_key = LV_KEY_ENTER;
 
     static uint8_t button_mask()
     {
@@ -870,56 +908,20 @@ namespace hexwallet
 
     static void buttons_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
     {
-      ButtonInputState &input = button_input;
-
-      const uint8_t sample = button_mask();
-      const uint32_t now = millis();
-      if (sample != input.candidate)
-      {
-        input.candidate = sample;
-        input.candidate_since = now;
-      }
-      if (now - input.candidate_since >= kButtonDebounceMs)
-        input.stable = input.candidate;
-
-      // A chord or a key change without a full release must not turn a
-      // navigation press into an ENTER release on the newly focused button.
-      if (input.stable != 0 && ((input.stable & (input.stable - 1)) != 0 ||
-                                (input.held_mask != 0 && input.stable != input.held_mask)))
-      {
-        lv_indev_wait_release(indev);
-        input.require_release = true;
-      }
-      if (input.require_release)
-      {
-        data->key = input.held_key;
-        data->state = LV_INDEV_STATE_RELEASED;
-        if (input.stable == 0 && sample == 0)
-        {
-          input.require_release = false;
-          input.held_mask = 0;
-        }
-        return;
-      }
-
-      if (input.stable != 0)
-      {
-        input.held_mask = input.stable;
-        input.held_key = button_key(input.stable);
-        data->key = input.held_key;
-        data->state = LV_INDEV_STATE_PRESSED;
-      }
-      else
-      {
-        input.held_mask = 0;
-        data->key = input.held_key;
-        data->state = LV_INDEV_STATE_RELEASED;
-      }
+      const uint8_t raw = button_mask();
+      const bool early_enter = raw && !button_input.pressed() &&
+                               button_key(raw) == LV_KEY_ENTER && !board_display_review_ready();
+      const uint8_t pressed = button_input.sample(raw, millis(), early_enter);
+      if (button_input.blocked()) lv_indev_wait_release(indev);
+      if (pressed) held_key = button_key(pressed);
+      data->key = held_key;
+      data->state = pressed ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
     }
 
     static void buttons_init_pins()
     {
-      button_input = ButtonInputState{};
+      button_input.disarm();
+      held_key = LV_KEY_ENTER;
       pinMode(HEXWALLET_PIN_BUTTON_1, INPUT_PULLUP);
 #if defined(HEXWALLET_PIN_BUTTON_2)
       pinMode(HEXWALLET_PIN_BUTTON_2, INPUT_PULLUP);
@@ -1023,10 +1025,13 @@ namespace hexwallet
       s_eink_bw = nullptr;
       s_eink_dirty = false;
 #if defined(HEXWALLET_EPD_NATIVE_SSD1680)
-      if (s_last_mono_frame) secure_zero(s_last_mono_frame, eink_frame_bytes(kEink29Width, kEink29Height));
-      free(s_last_mono_frame);
-      s_last_mono_frame = nullptr;
-      s_have_mono_frame = false;
+      if (s_last_frame) secure_zero(s_last_frame, eink_frame_size(HEXWALLET_EPD_WIDTH, HEXWALLET_EPD_HEIGHT, kEpdConvertDepth));
+      free(s_last_frame);
+      s_last_frame = nullptr;
+      s_have_frame = false;
+      s_frame_packed = false;
+      epd_release_controls();
+      s_supports_partial = false;
       s_mono_damage.reset(board_display_width(), board_display_height());
 #endif
 #endif
@@ -1082,8 +1087,8 @@ namespace hexwallet
 
   bool board_partial_refresh_supported()
   {
-#if defined(HEXWALLET_EPD_NATIVE_SSD1680)
-    return g_display_ready && kEpdColorMode == EinkColorMode::Mono && HEXWALLET_EPD_PROFILE != 3;
+#if defined(HEXWALLET_EPD_NATIVE_SSD1680) && HEXWALLET_ENABLE_LVGL
+    return g_display_ready && s_supports_partial;
 #else
     return false;
 #endif
@@ -1167,7 +1172,10 @@ namespace hexwallet
       pinMode(HEXWALLET_PIN_USER_BUTTON, INPUT_PULLUP);
       configured = true;
     }
-    return digitalRead(HEXWALLET_PIN_USER_BUTTON) == LOW;
+    static ButtonFilter boot;
+    const bool down = digitalRead(HEXWALLET_PIN_USER_BUTTON) == LOW;
+    // Stop the USB hold timer on the first release sample, including bounce.
+    return boot.sample(down, millis()) && down;
 #else
     return false;
 #endif
@@ -1195,27 +1203,15 @@ namespace hexwallet
 
     bool secure_element_bus_ready()
     {
-#if defined(HEXWALLET_SE051_I2C_SDA) && defined(HEXWALLET_SE051_I2C_SCL)
-      static bool started = false;
-      if (!started)
-      {
+      if (kSecureElementSda < 0 || kSecureElementScl < 0) return false;
 #ifdef HEXWALLET_SE051_ISO7816_RST_N
-        pinMode(HEXWALLET_SE051_ISO7816_RST_N, OUTPUT);
-        digitalWrite(HEXWALLET_SE051_ISO7816_RST_N, LOW);
+      if (!hold_iso7816_reset(HEXWALLET_SE051_ISO7816_RST_N)) return false;
 #endif
-        started = Wire1.begin(kSecureElementSda, kSecureElementScl);
-      }
-      return started;
-#elif defined(HEXWALLET_SE050_I2C_SDA) && defined(HEXWALLET_SE050_I2C_SCL)
-      static bool started = false;
-      if (!started)
-      {
-        started = Wire1.begin(kSecureElementSda, kSecureElementScl);
-      }
-      return started;
-#else
-      return false;
-#endif
+      // The NXP transport calls Wire1.end() on close. A cached 'started'
+      // flag would let the next probe use freed receive/transmit buffers.
+      if (!Wire1.begin(kSecureElementSda, kSecureElementScl, 100000)) return false;
+      Wire1.setTimeOut(100);
+      return true;
     }
 
   } // namespace
@@ -1231,8 +1227,8 @@ namespace hexwallet
 
   SecureElementProbeState board_secure_element_probe()
   {
-    if (se051_transport_in_use())
-      return SecureElementProbeState::PresentUnverified;
+    Wire1Lease lease;
+    if (!lease) return SecureElementProbeState::Busy;
     if (!secure_element_bus_ready())
       return SecureElementProbeState::NotConfigured;
     Wire1.beginTransmission(kSecureElementAddress);
@@ -1247,9 +1243,11 @@ namespace hexwallet
     bool camera_sccb_write(void *, uint8_t address, uint16_t reg, uint8_t value)
     {
       Wire1.beginTransmission(address);
-      Wire1.write(static_cast<uint8_t>(reg >> 8));
-      Wire1.write(static_cast<uint8_t>(reg & 0xFF));
-      Wire1.write(value);
+      if (Wire1.write(uint8_t(reg >> 8)) != 1 || Wire1.write(uint8_t(reg)) != 1 || Wire1.write(value) != 1) {
+        Wire1.flush();
+        Wire1.endTransmission();
+        return false;
+      }
       return Wire1.endTransmission() == 0;
     }
 
@@ -1258,8 +1256,11 @@ namespace hexwallet
       if (value == nullptr)
         return false;
       Wire1.beginTransmission(address);
-      Wire1.write(static_cast<uint8_t>(reg >> 8));
-      Wire1.write(static_cast<uint8_t>(reg & 0xFF));
+      if (Wire1.write(uint8_t(reg >> 8)) != 1 || Wire1.write(uint8_t(reg)) != 1) {
+        Wire1.flush();
+        Wire1.endTransmission();
+        return false;
+      }
       if (Wire1.endTransmission(false) != 0)
         return false;
       if (Wire1.requestFrom(address, static_cast<uint8_t>(1)) != 1)
@@ -1275,13 +1276,21 @@ namespace hexwallet
 
   CameraProbeState board_camera_probe(CameraInfo *info)
   {
+    Wire1Lease lease;
+    return board_camera_probe(lease, info);
+  }
+
+  CameraProbeState board_camera_probe(const Wire1Lease &lease, CameraInfo *info)
+  {
     if (info) *info = {};
 #if defined(HEXWALLET_CAMERA_SCCB_SDA) && defined(HEXWALLET_CAMERA_SCCB_SCL)
-    if (!se051_transport_in_use() && !Wire1.begin(HEXWALLET_CAMERA_SCCB_SDA, HEXWALLET_CAMERA_SCCB_SCL, 100000))
+    if (!lease || !Wire1.begin(HEXWALLET_CAMERA_SCCB_SDA, HEXWALLET_CAMERA_SCCB_SCL, 100000))
       return CameraProbeState::NotConfigured;
+    Wire1.setTimeOut(100);
     const CameraSccbBus bus = {nullptr, camera_sccb_write, camera_sccb_read, [](void *, uint32_t ms) { delay(ms); }};
     return camera_probe(bus, info);
 #else
+    (void)lease;
     return CameraProbeState::NotConfigured;
 #endif
   }
@@ -1327,14 +1336,12 @@ namespace hexwallet
                                     kEpdConvertDepth)));
     if (s_eink_bw == nullptr)
       return false;
-    if (kEpdColorMode == EinkColorMode::Mono)
+    s_last_frame = static_cast<uint8_t *>(board_alloc(
+        eink_frame_size(HEXWALLET_EPD_WIDTH, HEXWALLET_EPD_HEIGHT, kEpdConvertDepth)));
+    if (s_last_frame == nullptr)
     {
-      s_last_mono_frame = static_cast<uint8_t *>(board_alloc(eink_frame_bytes(kEink29Width, kEink29Height)));
-      if (s_last_mono_frame == nullptr)
-      {
-        release_display();
-        return false;
-      }
+      release_display();
+      return false;
     }
     if (!epd_native_init())
     {
@@ -1342,6 +1349,7 @@ namespace hexwallet
       release_display();
       return false;
     }
+    s_supports_partial = s_epd_native.partial_supported();
     memset(s_eink_bw, 0, s_epd_native.frame_bytes());
     if (!lvgl_register_display(board_display_width(), board_display_height(),
                                true, eink_flush_cb))
@@ -1422,6 +1430,9 @@ namespace hexwallet
 #if HEXWALLET_ENABLE_LVGL
     // A held key or touch belongs to the previous screen, never the new review.
     if (g_keypad != nullptr) lv_indev_wait_release(g_keypad);
+#if defined(HEXWALLET_PIN_BUTTON_1) && (HEXWALLET_PIN_BUTTON_1 >= 0)
+    button_input.disarm();
+#endif
     if (g_touch != nullptr) lv_indev_wait_release(g_touch);
 #endif
 #if HEXWALLET_ENABLE_LVGL && defined(HEXWALLET_DISPLAY_KIND_EINK)
@@ -1434,6 +1445,9 @@ namespace hexwallet
 
   bool board_display_review_ready()
   {
+#if HEXWALLET_ENABLE_LVGL && defined(HEXWALLET_EPD_NATIVE_SSD1680)
+    if (s_panel_job.load(std::memory_order_acquire) != PanelJob::Idle) return false;
+#endif
     return g_display_ready && !g_review_frame_pending;
   }
 

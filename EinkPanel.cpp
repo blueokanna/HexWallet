@@ -14,7 +14,6 @@ namespace hexwallet
     constexpr uint8_t kCmdSwReset = 0x12;
     constexpr uint8_t kCmdMasterActivation = 0x20;
     constexpr uint8_t kCmdUpdateControl2 = 0x22;
-    constexpr uint8_t kCmdWriteRam = 0x24;
     constexpr uint8_t kCmdWriteLut = 0x32;
     constexpr uint8_t kCmdBorderWaveform = 0x3C;
     constexpr uint8_t kCmdUpdateControl = 0x21;
@@ -57,7 +56,7 @@ namespace hexwallet
     needs_baseline_ = true;
     config_ = {};
     if (bus.command == nullptr || bus.reset == nullptr || bus.busy == nullptr ||
-        bus.delay_ms == nullptr || bus.data == nullptr)
+        bus.delay_ms == nullptr || bus.data == nullptr || bus.now_ms == nullptr)
     {
       return false;
     }
@@ -88,23 +87,17 @@ namespace hexwallet
     {
       if (config.width % 4 != 0)
         return false;
-      // A 4-color panel has no partial waveform. Accepting a LUT here would
-      // mean shipping a refresh that physically cannot work.
-      if (config.partial_lut != nullptr)
-        return false;
     }
     else if (config.width % 8 != 0)
     {
       return false;
     }
-    if ((config.controller == EinkController::Ssd1680 || config.partial_lut != nullptr) &&
-        (config.partial_timeout_ms == 0 || config.partial_budget == 0)) return false;
-    const size_t waveform_bytes = config.controller == EinkController::HinkE029A01 ? 30 : 159;
-    if ((config.partial_lut != nullptr && config.partial_lut_size != waveform_bytes) ||
-        (config.partial_lut == nullptr && config.partial_lut_size != 0))
+    if (config.controller == EinkController::Ssd1680)
     {
-      return false;
+      if (!config.partial_timeout_ms || !config.partial_budget ||
+          config.partial_lut_size != (config.partial_lut ? 159U : 0U)) return false;
     }
+    else if (config.partial_lut || config.partial_lut_size) return false;
     bus_ = bus;
     config_ = config;
     if (config_.color == EinkColorMode::FourColor)
@@ -355,32 +348,44 @@ namespace hexwallet
 
   EinkRefreshResult EinkPanel::wait_idle(uint32_t timeout_ms)
   {
-    uint32_t waited = 0;
-    while (bus_.busy(bus_.context))
+    const uint32_t start = bus_.now_ms(bus_.context);
+    bool idle_seen = false;
+    for (;;)
     {
-      if (waited >= timeout_ms)
+      const uint32_t elapsed = bus_.now_ms(bus_.context) - start;
+      const bool idle = elapsed <= timeout_ms && !bus_.busy(bus_.context);
+      // A single inactive sample during a refresh can be a glitch. Do not
+      // unlock the review or issue another command until idle is stable.
+      if (idle && idle_seen) return EinkRefreshResult::Ok;
+      idle_seen = idle;
+      if (elapsed >= timeout_ms)
       {
         ++stats_.busy_timeouts;
         stats_.initialised = false;
         last_error_ = EinkRefreshResult::BusyTimeout;
         return EinkRefreshResult::BusyTimeout;
       }
-      bus_.delay_ms(bus_.context, 10);
-      waited += 10;
+      const uint32_t left = timeout_ms - elapsed;
+      bus_.delay_ms(bus_.context, idle ? 1 : (left < 10 ? left : 10));
     }
-    return EinkRefreshResult::Ok;
   }
 
   EinkRefreshResult EinkPanel::wait_refresh_cycle(uint32_t timeout_ms)
   {
     // Activation can return before BUSY asserts (polarity is board-specific).
-    // A disconnected panel can
-    // otherwise appear idle for the entire transaction, even for a full frame.
+    // Measure wall time across scheduler stalls and millis() rollover. Require
+    // two active samples to reject a single transient on a disconnected line.
     const uint32_t start_timeout = timeout_ms < 100 ? timeout_ms : 100;
-    for (uint32_t elapsed = 0; ; ++elapsed)
+    const uint32_t start = bus_.now_ms(bus_.context);
+    bool active = false;
+    for (;;)
     {
-      if (bus_.busy(bus_.context)) return wait_idle(timeout_ms - elapsed);
-      if (elapsed == start_timeout) break;
+      const uint32_t elapsed = bus_.now_ms(bus_.context) - start;
+      if (elapsed >= timeout_ms || (!active && elapsed > start_timeout)) break;
+      const bool sample = bus_.busy(bus_.context);
+      if (active && sample) return wait_idle(timeout_ms - elapsed);
+      active = sample;
+      if (!active && elapsed >= start_timeout) break;
       bus_.delay_ms(bus_.context, 1);
     }
     ++stats_.busy_timeouts;
@@ -410,6 +415,7 @@ namespace hexwallet
       return EinkRefreshResult::BufferTooSmall;
     }
     const EinkRect whole = {0, 0, config_.width, config_.height};
+    if (wait_idle(config_.full_timeout_ms) != EinkRefreshResult::Ok) return last_error_;
     if (config_.controller == EinkController::Ssd1683)
     {
       if (!push_window_color(bitmap, size, whole))
@@ -423,8 +429,7 @@ namespace hexwallet
       const uint8_t zero = 0;
       if (!command(0x12, &zero, 1))
         return EinkRefreshResult::BusFault;
-      bus_.delay_ms(bus_.context, 100);
-      auto result = wait_idle(config_.full_timeout_ms);
+      auto result = wait_refresh_cycle(config_.full_timeout_ms);
       if (result != EinkRefreshResult::Ok)
         return result;
       if (!command(0x02, &zero, 1))
@@ -440,8 +445,6 @@ namespace hexwallet
     }
     // Restore full-refresh border/temperature/RAM mode after a partial cycle.
     const bool hink = config_.controller == EinkController::HinkE029A01;
-    if (hink && wait_idle(config_.full_timeout_ms) != EinkRefreshResult::Ok)
-      return last_error_;
     if (!hink && stats_.partials_since_full != 0 && !begin_panel())
     {
       stats_.initialised = false;
@@ -459,10 +462,6 @@ namespace hexwallet
     const auto result = activate_mono(update, config_.full_timeout_ms);
     if (result != EinkRefreshResult::Ok)
       return result;
-    // SSD1608 switches its writable RAM bank on activation. Seed the other
-    // bank before any differential refresh, including the first after wake.
-    if (hink && partial_supported() && (!set_window(whole) || !push_window(bitmap, size, whole)))
-      return EinkRefreshResult::BusFault;
     ++stats_.full_refreshes;
     stats_.partials_since_full = 0;
     needs_baseline_ = false;
@@ -491,23 +490,17 @@ namespace hexwallet
     // exhausted ghosting budget always establish a complete new baseline.
     if (needs_baseline_ || full_refresh_due())
       return full_refresh(bitmap, size);
-    if (config_.controller == EinkController::HinkE029A01 &&
-        wait_idle(config_.partial_timeout_ms) != EinkRefreshResult::Ok)
+    if (wait_idle(config_.partial_timeout_ms) != EinkRefreshResult::Ok)
       return last_error_;
     const auto prepared = prepare_partial_update();
     if (prepared != EinkRefreshResult::Ok) return prepared;
     if (!set_window(window) || !push_window(bitmap, size, window))
       return EinkRefreshResult::BusFault;
-    const bool hink = config_.controller == EinkController::HinkE029A01;
-    // SSD1608 R22h: enable clock + charge pump, apply pattern, disable both.
-    // Leave the host LUT intact and skip the initial-display (flashing) phase.
-    uint8_t update = 0xc7;
-    if (!hink) update = config_.partial_lut ? kUpdatePartialHost : kUpdatePartialOtp;
+    const uint8_t update = config_.partial_lut ? kUpdatePartialHost : kUpdatePartialOtp;
     const auto result = activate_mono(update, config_.partial_timeout_ms);
     if (result != EinkRefreshResult::Ok) return result;
-    // Synchronize only the changed bytes after BUSY releases. SSD1608 writes
-    // the newly selected bank via 24h; SSD1680 explicitly addresses old RAM.
-    if (!set_window(window) || !push_window(bitmap, size, window, hink ? kCmdWriteRam : 0x26))
+    // Synchronize changed bytes in SSD1680 old RAM after BUSY releases.
+    if (!set_window(window) || !push_window(bitmap, size, window, 0x26))
       return EinkRefreshResult::BusFault;
     ++stats_.partial_refreshes;
     if (stats_.partials_since_full < 0xFF) ++stats_.partials_since_full;
@@ -516,11 +509,6 @@ namespace hexwallet
 
   EinkRefreshResult EinkPanel::prepare_partial_update()
   {
-    if (config_.controller == EinkController::HinkE029A01)
-    {
-      return command(kCmdWriteLut, config_.partial_lut, config_.partial_lut_size)
-                 ? EinkRefreshResult::Ok : EinkRefreshResult::BusFault;
-    }
     // Complete WS layout from SSD1680 section 6.7. Voltage/end settings must
     // travel with the LUT; an OTP load must not replace this register content.
     if (config_.partial_lut != nullptr)
@@ -548,6 +536,7 @@ namespace hexwallet
   {
     if (!stats_.initialised)
       return EinkRefreshResult::NotInitialised;
+    if (wait_idle(config_.full_timeout_ms) != EinkRefreshResult::Ok) return last_error_;
     if (config_.controller == EinkController::Ssd1683)
     {
       const uint8_t zero = 0, check = 0xa5;
@@ -565,9 +554,6 @@ namespace hexwallet
       return EinkRefreshResult::Ok;
     }
     const uint8_t mode = kDeepSleepMode;
-    if (config_.controller == EinkController::HinkE029A01 &&
-        wait_idle(config_.full_timeout_ms) != EinkRefreshResult::Ok)
-      return last_error_;
     if (!command(kCmdDeepSleep, &mode, 1))
     {
       return EinkRefreshResult::BusFault;
@@ -695,6 +681,10 @@ namespace hexwallet
       uint8_t active_command;
       bool have_ram;
       int busy_polls;
+      uint32_t now;
+      uint32_t stall_ms;
+      bool busy_spike;
+      bool false_idle;
       bool fail_next;
       bool ignore_activation;
       bool fail_reset;
@@ -724,8 +714,11 @@ namespace hexwallet
       case kCmdUpdateControl2:
         if (size == 1) bus->update_control = data[0];
         break;
+      case kCmdSwReset: // Four-color refresh carries one parameter.
+        if (!size) break;
+        [[fallthrough]];
       case kCmdMasterActivation:
-        if (!bus->ignore_activation && bus->busy_polls == 0) bus->busy_polls = 3;
+        if (!bus->ignore_activation && bus->busy_polls == 0) bus->busy_polls = bus->busy_spike ? 1 : 3;
         break;
       case 0x24:
         if (!bus->have_ram && size != 0 && data != nullptr)
@@ -781,6 +774,10 @@ namespace hexwallet
     bool fake_busy(void *context)
     {
       FakeBus *bus = static_cast<FakeBus *>(context);
+      if (bus->false_idle && bus->busy_polls == 1) {
+        bus->busy_polls = 100000;
+        return false;
+      }
       if (bus->busy_polls > 0)
       {
         --bus->busy_polls;
@@ -791,9 +788,11 @@ namespace hexwallet
 
     void fake_delay(void *context, uint32_t milliseconds)
     {
-      (void)context;
-      (void)milliseconds;
+      auto &bus = *static_cast<FakeBus *>(context);
+      bus.now += milliseconds + bus.stall_ms;
     }
+
+    uint32_t fake_now(void *context) { return static_cast<FakeBus *>(context)->now; }
 
     size_t count_command(const FakeBus &bus, uint8_t command)
     {
@@ -818,7 +817,7 @@ namespace hexwallet
     memset(lut, 0x11, sizeof(lut));
 
     FakeBus fake = {};
-    EinkBus bus = {&fake, fake_command, fake_reset, fake_busy, fake_delay, fake_data};
+    EinkBus bus = {&fake, fake_command, fake_reset, fake_busy, fake_delay, fake_data, fake_now};
     EinkPanelConfig config = {};
     config.width = kEink29Width;
     config.height = kEink29Height;
@@ -923,12 +922,12 @@ namespace hexwallet
     // A BUSY line that never releases is a fault, not a completed frame.
     FakeBus stuck = {};
     stuck.busy_polls = 100000;
-    EinkBus stuck_bus = {&stuck, fake_command, fake_reset, fake_busy, fake_delay, fake_data};
+    EinkBus stuck_bus = {&stuck, fake_command, fake_reset, fake_busy, fake_delay, fake_data, fake_now};
     EinkPanel stuck_panel;
     passed = !stuck_panel.begin(stuck_bus, config) && passed;
     EinkPanel busy_panel;
     FakeBus healthy = {};
-    EinkBus healthy_bus = {&healthy, fake_command, fake_reset, fake_busy, fake_delay, fake_data};
+    EinkBus healthy_bus = {&healthy, fake_command, fake_reset, fake_busy, fake_delay, fake_data, fake_now};
     passed = busy_panel.begin(healthy_bus, config) && passed;
     healthy.busy_polls = 100000;
     passed = busy_panel.full_refresh(frame, sizeof(frame)) ==
@@ -941,11 +940,28 @@ namespace hexwallet
     passed = busy_panel.begin(healthy_bus, config) && passed;
     passed = busy_panel.full_refresh(frame, sizeof(frame)) == EinkRefreshResult::BusyNotAsserted && passed;
     passed = !busy_panel.stats().initialised && busy_panel.stats().full_refreshes == 0 && passed;
+    healthy = {};
+    passed = busy_panel.begin(healthy_bus, config) && passed;
+    healthy.now = UINT32_MAX - 1;
+    passed = busy_panel.full_refresh(frame, sizeof(frame)) == EinkRefreshResult::Ok && passed;
+    healthy.busy_spike = true;
+    passed = busy_panel.full_refresh(frame, sizeof(frame)) == EinkRefreshResult::BusyNotAsserted && passed;
+    healthy = {};
+    passed = busy_panel.begin(healthy_bus, config) && passed;
+    healthy.false_idle = true;
+    passed = busy_panel.full_refresh(frame, sizeof(frame)) == EinkRefreshResult::BusyTimeout &&
+             !busy_panel.stats().initialised && busy_panel.stats().full_refreshes == 0 && passed;
+    healthy = {};
+    passed = busy_panel.begin(healthy_bus, config) && passed;
+    healthy.busy_polls = 1;
+    healthy.stall_ms = config.full_timeout_ms;
+    passed = busy_panel.full_refresh(frame, sizeof(frame)) == EinkRefreshResult::BusyTimeout &&
+             healthy.ram_bytes == 0 && passed;
 
     // HINK uses the old mono register set, not SSD1680's sensor/old-RAM/LUT.
     {
       FakeBus hink_fake = {};
-      EinkBus hink_bus = {&hink_fake, fake_command, fake_reset, fake_busy, fake_delay, fake_data};
+      EinkBus hink_bus = {&hink_fake, fake_command, fake_reset, fake_busy, fake_delay, fake_data, fake_now};
       EinkPanelConfig hink_config = {};
       hink_config.width = kEink29Width;
       hink_config.height = kEink29Height;
@@ -992,36 +1008,12 @@ namespace hexwallet
       passed = !hink_panel.begin(hink_bus, hink_config) &&
           hink_panel.last_error() == EinkRefreshResult::InvalidConfig && passed;
 
-      // E029A01's 30-byte host LUT and alternating RAM banks. The first
-      // request, the exhausted budget and waking must all reseed both banks.
+      // Reject the old 30-byte waveform before any reset or command.
       hink_fake = {};
+      hink_fake.fail_reset = true;
       hink_config.partial_lut_size = 30;
-      const EinkRect strip = {16, 260, 8, 2};
-      passed = hink_panel.begin(hink_bus, hink_config) && hink_panel.partial_supported() && passed;
-      for (unsigned cycle = 0; cycle < 2; ++cycle)
-      {
-        hink_fake = {};
-        passed = hink_panel.partial_refresh(frame, sizeof(frame), strip) == EinkRefreshResult::Ok &&
-            hink_fake.update_control == 0xdf && hink_fake.ram_bytes == 2 * sizeof(frame) &&
-            hink_fake.lut_bytes == 0 && count_command(hink_fake, 0x24) == 2 && passed;
-        hink_fake = {};
-        passed = hink_panel.partial_refresh(frame, sizeof(frame), strip) == EinkRefreshResult::Ok &&
-            hink_fake.update_control == 0xc7 && hink_fake.lut_bytes == 30 &&
-            hink_fake.window_x[0] == 2 && hink_fake.window_x[1] == 2 &&
-            hink_fake.window_y[0] == 4 && hink_fake.window_y[1] == 1 &&
-            hink_fake.window_y[2] == 5 && hink_fake.window_y[3] == 1 &&
-            hink_fake.ram_bytes == 4 && count_command(hink_fake, 0x24) == 2 &&
-            count_command(hink_fake, 0x20) == 1 && count_command(hink_fake, 0x26) == 0 &&
-            count_command(hink_fake, 0x3f) == 0 && hink_panel.full_refresh_due() && passed;
-      }
-      passed = hink_panel.sleep() == EinkRefreshResult::Ok && hink_panel.wake() && passed;
-      hink_fake = {};
-      passed = hink_panel.partial_refresh(frame, sizeof(frame), strip) == EinkRefreshResult::Ok &&
-          hink_fake.update_control == 0xdf && hink_fake.ram_bytes == 2 * sizeof(frame) && passed;
-      hink_fake = {};
-      hink_fake.ignore_activation = true;
-      passed = hink_panel.partial_refresh(frame, sizeof(frame), strip) == EinkRefreshResult::BusyNotAsserted &&
-          count_command(hink_fake, 0x24) == 1 && !hink_panel.stats().initialised && passed;
+      passed = !hink_panel.begin(hink_bus, hink_config) && !hink_panel.partial_supported() &&
+          hink_panel.last_error() == EinkRefreshResult::InvalidConfig && hink_fake.command_count == 0 && passed;
     }
 
     // --- 4-color panel: 2bpp, full refresh only --------------------------
@@ -1060,7 +1052,7 @@ namespace hexwallet
 
       FakeBus color_fake = {};
       EinkBus color_bus = {&color_fake, fake_command, fake_reset, fake_busy,
-                           fake_delay, fake_data};
+                           fake_delay, fake_data, fake_now};
       passed = color_panel.begin(color_bus, color_config) && passed;
       passed = color_panel.color_mode() == EinkColorMode::FourColor && passed;
       passed = !color_panel.partial_supported() && passed;
@@ -1091,6 +1083,9 @@ namespace hexwallet
                    EinkRefreshResult::BufferTooSmall &&
                color_fake.ram_bytes == 0 && passed;
       passed = color_panel.sleep() == EinkRefreshResult::Ok && passed;
+      color_fake.ignore_activation = true;
+      passed = color_panel.wake() && color_panel.full_refresh(color_frame, sizeof(color_frame)) ==
+               EinkRefreshResult::BusyNotAsserted && !color_panel.stats().initialised && passed;
     }
 
     // Damage union and clipping.

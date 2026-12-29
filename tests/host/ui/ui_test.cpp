@@ -1,8 +1,10 @@
 #include <stdio.h>
+#include <memory>
 #include <string>
 #include <vector>
 #include "EinkFrame.h"
 #include "CameraDecode.h"
+#include "src/quirc/quirc.h"
 #include "WalletWorker.h"
 #include "../../../WalletUi.cpp"
 
@@ -299,6 +301,32 @@ static bool audited_capture(lv_display_t *display, const char *directory, const 
     return false;
   }
   return capture(display, directory, name);
+}
+
+// Decode the final rotated 1-bit panel image, including LVGL compositing and
+// clipping. Reading the QR encoder's input or its canvas would miss these.
+static bool panel_qr_matches(lv_display_t *display, const char *address) {
+  lv_refr_now(display);
+  uint8_t frame[128 * 296 / 8]{};
+  if (!hexwallet::eink_pack_landscape(display_pixels, 296, 128, {0, 0, 296, 128}, 1, frame, sizeof(frame))) return false;
+  std::unique_ptr<quirc, decltype(&quirc_destroy)> decoder(quirc_new(), quirc_destroy);
+  if (!decoder || quirc_resize(decoder.get(), 128, 296)) return false;
+  auto *pixels = quirc_begin(decoder.get(), nullptr, nullptr);
+  for (size_t i = 0; i < sizeof(frame) * 8; ++i)
+    pixels[i] = (frame[i / 8] & (0x80 >> (i % 8))) ? 0 : 255;
+  quirc_end(decoder.get());
+  // quirc_count includes candidate grids with invalid format or ECC. Require
+  // exactly one decodable symbol in the whole frame, with no extra bytes.
+  int decoded = 0;
+  for (int i = 0; i < quirc_count(decoder.get()); ++i) {
+    quirc_code code{};
+    quirc_data data{};
+    quirc_extract(decoder.get(), i, &code);
+    if (quirc_decode(&code, &data) != QUIRC_SUCCESS) continue;
+    if (data.payload_len != int(strlen(address)) || memcmp(data.payload, address, data.payload_len)) return false;
+    ++decoded;
+  }
+  return decoded == 1;
 }
 
 static bool type_key(lv_indev_t *keypad, const char *caption) {
@@ -905,6 +933,26 @@ int main(int argc, char **argv)
     CHECK(btc_buf != eth_buf && btc_buf->data != eth_buf->data);
     CHECK(!memcmp(btc_buf->data + 8, coin_icon_find("BTC")->pixels, kCoinIconBytes));
     CHECK(!memcmp(eth_buf->data + 8, coin_icon_find("ETH")->pixels, kCoinIconBytes));
+  }
+  open_page(Page::Home);
+
+  // Public phone-review wallet. Both networks start with t1, so check that
+  // switching networks changes the path, human-readable address and QR.
+  const struct { const char *network, *address, *path; } transparent[] = {
+      {"zec", "t1XVXWCvpMgBvUaed4XDqWtgQgJSu1Ghz7F", "m/44'/133'/0'/0/0"},
+      {"zer", "t1gPNT5fwfgtK7z7kau4KxDwDf4kmB9ip54", "m/44'/323'/0'/0/0"}};
+  for (const auto &receiver : transparent) {
+    CHECK(wallet_ui_show_address(receiver.network, receiver.address, receiver.path));
+    CHECK(panel_qr_matches(display, receiver.address));
+    CHECK(audit_labels(screen_content));
+    sealed_lines.clear();
+    collect_review_labels(reader_target);
+    CHECK(sealed_lines.size() >= 3 && sealed_lines[0] == std::string(tr("Receive / ", "收款 / ")) + receiver.network);
+    std::string ungrouped;
+    for (char c : sealed_lines[1]) if (c != ' ') ungrouped += c;
+    CHECK(ungrouped == receiver.address && sealed_lines[2] == receiver.path);
+    lv_obj_scroll_to_y(reader_target, LV_COORD_MAX, LV_ANIM_OFF);
+    CHECK(panel_qr_matches(display, receiver.address));
   }
   open_page(Page::Home);
 

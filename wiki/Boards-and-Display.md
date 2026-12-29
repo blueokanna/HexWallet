@@ -15,7 +15,7 @@ pinout. Nothing is inferred from a board name.
 | 4 | T-Deck Max | 240×320 GDEQ031T10 / UC8253, SPI | none verified | BOOT is the only usable key; touch sits behind an XL9555 and is not wired |
 | 5 | T-Echo Lite Kit | 176×192, SPI | TCA8418 keyboard | nRF52840 pin map only; no nRF52 build target in this tree |
 | 6 | Headless | none | BOOT: S3 GPIO0, P4 GPIO35 | Serial CLI; approval without a trusted local display is refused by default |
-| 7 | HexWallet P4 rev A | 296×128 landscape, SSD1680 SPI | OK, Previous, Next, Back | SE051C2HQ1 on I²C, PN7161 on the shared SPI bus |
+| 7 | HexWallet P4 rev A | 296×128 landscape, panel-specific SPI profile | OK, Previous, Next, Back | SE051C2HQ1 on I²C, PN7161 on the shared SPI bus |
 
 Board 7 comes from the EasyEDA project `c26102103`; each pin comment names the package pad, so the
 GPIO column can be re-derived from the P4 datasheet before first power-on. The panel and the PN7161
@@ -29,34 +29,28 @@ The `TX` and `RX` board pads reach the ROM UART0 pins, U1 pads 69 (GPIO37) and 7
 
 The gallery contains 66 states and 132 individual 296 × 128 PNGs, rendered with host LVGL 9.5.0 and the firmware's panel conversion. The HTML view filters by language. [Bilingual gallery](UI-Gallery) · [HTML gallery](ui-gallery/index.html) · [Current tests](Testing) · [UI audit of 2026-11-24](UI-Audit-2026-11-24)
 
-A 2.9-inch diagonal is not a protocol. The P4 board selects an explicit profile:
+Choose the profile from the fitted controller and panel documentation. The [build script](Build-and-Flash#flash-layout) exposes profiles 0, 3 and 4. Profiles 1 and 2 are separate driver configurations.
 
 | `HEXWALLET_EPD_PROFILE` | Panel | Refresh |
 | --- | --- | --- |
-| 0 (default) | SSD1680 mono 128×296 | full refresh; partial uses the controller's OTP waveform |
+| 0 | SSD1680 mono 128×296 | `-Ssd1680`, full and OTP partial refresh |
 | 1 | SSD1683-class four-colour 128×296 | 2bpp, full refresh only, BUSY active low |
 | 2 | SSD1680 mono V2 | partial uses OTP, BUSY active high |
 | 3 | HINK-E029A01 mono 128×296 (SSD1608/IL3820-family commands) | 2 MHz SPI, room-temperature OTP full refresh; BUSY low per A/0 manual |
-| 4 | E029A01N16C355 with E029A01-FPC-A1, 128×296 mono | 2 MHz SPI, 25 °C OTP full refresh, 30-byte family reference partial waveform, BUSY low per supplied A/0 manual |
+| 4 | E029A01N16C355 with E029A01-FPC-A1, 128×296 mono | `-E029A01N16C355`, 2 MHz SPI, 25 °C OTP full refresh only, active-low BUSY assumed from HINK A/0 |
 
-Select profile 3 with `tools/build_p4_board.ps1 -HinkE029A01` for a HINK-E029A01 panel.
-The COM6 8 MiB USB Serial/JTAG assembly also needs `-FlashSizeMiB 8 -UsbSerialJtag`.
+Select `-HinkE029A01` for profile 3. The recorded COM6 assembly uses profile 4.
 HINK uses `0x12` for software reset, `0x24` for 1bpp RAM and `0x20` for activation.
-The Waveshare G four-colour manual does not apply. Profile 3 writes 25 C through `0x1A`
-because the board has no external panel temperature sensor, then uses `0x22=0xDF` to load
-OTP, perform a full refresh and shut down the pump without reading the absent sensor.
-This is a room-temperature bring-up configuration; other temperatures need validation.
-It omits SSD1680's `0x18` internal sensor selection, two-byte `0x21`, and `0x26` old RAM writes.
+Profiles 3 and 4 write 25 °C through `0x1A` because the board has no external panel temperature sensor. They use `0x22=0xDF` to load the OTP waveform, perform a full refresh and shut down the pump. This fixed input is for room-temperature evaluation only. Both profiles omit SSD1680's `0x18` internal sensor selection, two-byte `0x21` and `0x26` old RAM writes.
 
 The HINK A/0 manual specifies BUSY low, while the GDEH029A1 / GxEPD2_290 driver uses high.
 After checking the fitted panel, `-EpdBusyActiveLevel 1` (or the build macro
 `HEXWALLET_EPD_BUSY_ACTIVE_LEVEL=1`) selects high explicitly; firmware logs the selection.
 The complete marking `E029A01N16C355` has no independently verified datasheet here.
 Its suffix alone does not establish polarity, OTP contents or waveform compatibility.
-HINK's host LUT is 30 bytes; profile 3 currently supports full refresh only and rejects
-SSD1680's 159-byte partial waveform.
+Both profiles reject host-supplied partial waveforms and omit LUT writes through `0x32`.
 
-Select profile 4 with `-E029A01N16C355`. The first frame after boot or wake uses a full refresh and seeds both RAM banks. Small changes use a byte-aligned window and the Waveshare V1 2.9-inch monochrome differential waveform. After activation and a completed BUSY cycle the driver writes the same window to the other bank. The board schedules a full refresh after eight partial updates. On COM6 the reinserted panel's RESET still reads high when driven low. BUSY polarity and visible full/partial refresh remain unverified on this assembly. [Reference waveform](https://github.com/waveshareteam/e-Paper/blob/master/Arduino/epd2in9/epd2in9.cpp)
+**Stop if RESET fails readback.** With the panel installed on the [COM6 assembly](validation#com6-bring-up), GPIO17 stayed high when driven low. Disconnect power before handling the flex. Check the connector, shorts and resistance to each supply before another powered test. Do not try alternative waveforms or reverse BUSY to clear this fault. The board has no software switch for the panel boost rails.
 
 For the 24-pin FPC, align pin 1 with the C47 end of the socket. With respect to pin 17 (ground), verify the supply on pins 15 (VDDIO) and 16 (VCI). Pin 8 is grounded for 4-wire SPI. GPIO17 drives pin 10 (RES#); GPIO18 samples pin 9 (BUSY). The driver preloads RES# high, waits 200 ms, drives low for 10 ms, then drives high for 200 ms and checks for idle BUSY (high) before software reset `0x12`. These delays are driver settings. The manual specifies the electrical levels and order on pages 8, 18 and 23. At VDDIO = 3.3 V a scope at the pin 10 solder joint should show ≤0.66 V while asserted and ≥2.64 V after release. A successful visible frame also requires BUSY to go low during activation and return high.
 
@@ -64,26 +58,25 @@ References: [HINK A/0 manufacturer manual mirror](https://github.com/ieiao/hansh
 [HINK hardware demo](https://github.com/ieiao/hanshow-2in9-epaper),
 [Zephyr E029A01 / SSD1608 mapping](https://github.com/zephyrproject-rtos/zephyr/blob/main/boards/shields/waveshare_epaper/doc/index.rst).
 
-Rules the driver enforces:
+### Driver safeguards
 
-- A board that needs a tuned waveform defines a 159-byte `HEXWALLET_EPD_PARTIAL_LUT`; the first 153
+- A tuned SSD1680 waveform requires a 159-byte `HEXWALLET_EPD_PARTIAL_LUT`. The first 153
   bytes go to `0x32`, followed by EOPT, VGH, VSH1/VSH2/VSL and VCOM. A waveform table without the
-  voltage settings is rejected — that is the usual cause of ghosting.
-- Four-colour mode requires `HEXWALLET_EPD_COLOR_INIT`, an explicit register table. Without it
-  `begin()` fails and prints `ERR: e-paper panel did not initialise`; it does not fall back to a
-  grey-looking screen.
-- Full refresh establishes the old/new RAM baseline; partial refresh syncs the old frame afterwards.
+  voltage settings is rejected.
+- Four-colour mode requires a panel-specific `HEXWALLET_EPD_COLOR_INIT` register table. If the table is missing, `begin()` fails and the board reports `ERR: e-paper panel did not initialise`.
+- On SSD1680, full refresh establishes the old/new RAM baseline. Partial refresh syncs the old frame afterwards.
   The first update, or exhaustion of the eight-partial budget, forces a full refresh. Partial
   windows must be byte-aligned.
-- Mono frames use 1 = black and are inverted for the SSD1680 RAM. A transfer failure invalidates the
-  panel state instead of leaving a half-updated screen.
-- Refresh timeouts are 45 s full / 4 s partial. That is a failure bound, not a measured refresh time.
+- Mono frames use 1 for black and are inverted for panel RAM. A failed transfer invalidates the display state. A previous or incomplete image may remain visible.
+- BUSY wait limits are 45 s for full refresh and 4 s for partial refresh. The driver waits up to 100 ms for the first active sample after activation.
 
-The approval barrier is released only after refresh succeeds. A reset readback failure stops
-initialization and releases the reset output. BUSY must assert and then return idle. Failed reset,
-missing BUSY activity, timeout or SPI failure cannot release the approval barrier.
+The driver preloads both selects high and biases an open BUSY input toward busy. It checks RESET, D/C and both selects before clocking data. A refresh needs two active BUSY samples and two idle samples. A control fault, missing BUSY cycle or timeout blocks approval. GPIO readback verifies only the MCU pad. Check the far end of the flex and inspect the visible frame separately.
+
+The display task runs transfers and idle sleep separately from the UI loop. It skips identical packed frames, combines changes and waits at least 900 ms after a completed refresh before starting the next one. The panel waveform determines actual refresh time.
 
 With the display on the left and the bottom-side application keys facing the viewer, the PCB maps left to right to OK (GPIO30), Previous (GPIO31), Next (GPIO32) and Back (GPIO33). A long press on the independent BOOT switch (GPIO35) controls USB data at runtime. Physical mounting awaits verification.
+
+The four keys are active low. Startup and each new review require all four keys released for 25 ms. A sampled chord or a switch to another key without a stable release cancels the gesture. Release and press OK again if it was first sampled before the frame completed. BOOT on U1 pad 66 must be released after reset before a new three-second hold can toggle USB data. The [SRAM button diagnostic](../tools/p4_ram_probe/README.md) reports all five inputs independently.
 
 On the 296 × 128 review screen, Previous and Next move by text row. OK advances one page with overlapping text. At the end, another press selects Reject. Use Next to select approval and hold OK for 750 ms. Back rejects a pending phone request or closes a serial review. The pairing decision page repeats the six-digit code alongside all 64 hexadecimal characters of the phone key. [Review and pairing frames](UI-Gallery)
 

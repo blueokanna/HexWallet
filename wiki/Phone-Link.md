@@ -131,6 +131,8 @@ Install the adapter's pinned dependencies with `npm ci --prefix tools --ignore-s
 7 TRON, 8 Cosmos, 9 Stellar, 10 Algorand, 11 NEAR, 12 Tezos, 13 XRP, 14 Chain (VET, ICX, TON, DCR,
 CKB, ADA, HIVE, SUI, FIL, DOT, KSM), 15 Dash. The complete `BEGIN_SIGN` application request must fit the 16,384-byte link payload, including its header and network identifier. Individual parsers may impose smaller transaction limits. Excess bytes are rejected, never truncated. The review expires after 120 seconds.
 
+For `zec` and `zer`, `ADDRESS` returns the wallet's `t1` address and BIP44 path. Use `change=0` for receiving and `1` for change. Check coin type `133` for ZEC and `323` for ZERO because the prefixes are shared. Kind `4` takes per-input paths in the [Zcash payload](Chain-Payloads#zcash). ZEC requires NU8 `0x42e13092` in the envelope and v5 header. ZERO uses `0x7361707a` in the envelope and a v4 header.
+
 Kind 15 takes a `DAS2` or `DAS3` payload. Both must carry every input's funding transaction; `DAS3`
 adds one flags byte whose bit 0 declares InstantSend intent. The device shows that declaration, says
 the lock is a quorum decision it cannot verify, and produces the same signed bytes either way. See
@@ -160,7 +162,5 @@ On navigation, field loss or lock, call `disconnect()`, close the paired session
 2. There is no distance bounding. An NFC relay can forward frames; the signature still requires a
    physical press on a screen showing the real recipient.
 3. The pairing code is 6 decimal digits plus the key fingerprint; compare both.
-4. The PN7161 driver follows NCI CORE_RESET / CORE_INIT / RF_DISCOVER_MAP / RF_DISCOVER (NFC-A
-   passive listen, 106 kbps) and has **not** been validated on hardware. Verify it with an EVK and a
-   reader before trusting it.
+4. PN7161 uses GPIO13 for NSS, GPIO14 for IRQ, GPIO15 for VEN and GPIO34 for DWL_REQ. The driver checks VEN and DWL_REQ, drains up to three startup notifications, then requires a successful `CORE_RESET_RSP` followed by a matching NXP NCI 2.0 `CORE_RESET_NTF`. It checks the `CORE_INIT_RSP` interface list for ISO-DEP before `RF_DISCOVER_MAP` and `RF_DISCOVER` (NFC-A passive listen, 106 kbps). Initialization failure requests VEN low. [UM11495](https://www.nxp.com/docs/en/user-manual/UM11495.pdf) · [COM6 observations](validation#com6-bring-up). RF, field loss and reader interoperability still require hardware tests.
 5. Boards without a display never review over the link. There is no fallback to host confirmation.

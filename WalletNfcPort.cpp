@@ -132,12 +132,13 @@ namespace hexwallet
       if (data == nullptr || size < 3 || size > kNciMaxPacket ||
           size != static_cast<size_t>(data[2]) + 3 || irq_asserted())
         return false;
-      for (unsigned attempt = 0; attempt < 2; ++attempt)
+      for (unsigned attempt = 0; attempt < 3; ++attempt)
       {
         if (irq_asserted())
           return false;
         nfc_spi.beginTransaction(SPISettings(1000000, MSBFIRST, SPI_MODE0));
-        if (!chip_select(true)) {
+        // The display task can hold the lock while IRQ changes.
+        if (irq_asserted() || !chip_select(true)) {
           nfc_spi.endTransaction();
           return false;
         }
@@ -150,7 +151,7 @@ namespace hexwallet
         if (!released) return false;
         if (ready)
           return true;
-        delay(5);
+        if (attempt < 2) delay(5);
       }
       return false;
     }
@@ -169,7 +170,7 @@ namespace hexwallet
         delay(1);
       }
       nfc_spi.beginTransaction(SPISettings(1000000, MSBFIRST, SPI_MODE0));
-      if (!chip_select(true)) {
+      if (!irq_asserted() || !chip_select(true)) {
         nfc_spi.endTransaction();
         return false;
       }
@@ -205,7 +206,7 @@ namespace hexwallet
 
     bool wait_for_response(uint8_t group, uint8_t oid, uint8_t *response,
                            size_t response_capacity, size_t *response_size,
-                           bool *saw_reset_notification, uint32_t timeout_ms)
+                           uint32_t timeout_ms)
     {
       uint8_t packet[kNciMaxPacket];
       const uint32_t started = millis();
@@ -217,23 +218,18 @@ namespace hexwallet
         size_t size = 0;
         if (!spi_read_packet(packet, sizeof(packet), &size,
                              timeout_ms - elapsed))
-          continue;
-        if (size < 3)
-          continue;
+          return false;
+        if (size < 3) return false;
         const uint8_t type = packet[0] & 0xe0;
         const uint8_t packet_group = packet[0] & 0x0f;
         const uint8_t packet_oid = packet[1];
         const size_t length = packet[2];
         if (size != 3 + length || (packet[0] & 0x10) != 0)
-          continue;
+          return false;
 
         if (type == kNotificationPacket && packet_group == kGidCore &&
             packet_oid == kCoreResetOid)
-        {
-          if (saw_reset_notification != nullptr)
-            *saw_reset_notification = true;
-          continue;
-        }
+          return false; // A reset invalidates every pending command.
         if (type == kResponsePacket && packet_group == group &&
             packet_oid == oid)
         {
@@ -244,6 +240,8 @@ namespace hexwallet
           *response_size = length;
           return true;
         }
+        if (type != kNotificationPacket || packet_group == kGidCore) return false;
+        delay(1);
       }
       return false;
     }
@@ -256,24 +254,62 @@ namespace hexwallet
       if (!send_command(group, oid, payload, payload_size))
         return false;
       return wait_for_response(group, oid, response, response_capacity,
-                               response_size, nullptr, timeout_ms);
+                               response_size, timeout_ms);
     }
 
-    bool nci_initialize(bool poll = false)
+    // NCI 2.0 CORE_INIT_RSP: fixed fields, then counted interface/extension
+    // lists. Require ISO-DEP before installing the listen or poll mapping.
+    bool supports_iso_dep(const uint8_t *response, size_t length)
     {
-      pinMode(HEXWALLET_NFC_PIN_IRQ, INPUT);
+      if (length < 14 || response[0] != 0 || response[8] < 4) return false;
+      size_t offset = 14;
+      bool supported = false;
+      for (unsigned i = 0; i < response[13]; ++i) {
+        if (length - offset < 2) return false;
+        supported |= response[offset] == kRfInterfaceIsoDep;
+        const size_t extensions = response[offset + 1];
+        offset += 2;
+        if (extensions > length - offset) return false;
+        offset += extensions;
+      }
+      return supported && offset == length;
+    }
+
+    bool nci_start(bool poll)
+    {
+      pinMode(HEXWALLET_NFC_PIN_IRQ, INPUT_PULLDOWN);
       pinMode(HEXWALLET_NFC_PIN_VEN, OUTPUT);
       digitalWrite(HEXWALLET_NFC_PIN_VEN, LOW);
 #if defined(HEXWALLET_NFC_PIN_DWL_REQ)
       pinMode(HEXWALLET_NFC_PIN_DWL_REQ, OUTPUT);
       digitalWrite(HEXWALLET_NFC_PIN_DWL_REQ, LOW);
 #endif
+      delayMicroseconds(10);
+      last_error = "PN7161 VEN or DWL_REQ readback failed";
+      if (digitalRead(HEXWALLET_NFC_PIN_VEN) != LOW) return false;
+#if defined(HEXWALLET_NFC_PIN_DWL_REQ)
+      if (digitalRead(HEXWALLET_NFC_PIN_DWL_REQ) != LOW) return false;
+#endif
       delay(10);
       digitalWrite(HEXWALLET_NFC_PIN_VEN, HIGH);
+      delayMicroseconds(10);
+      if (digitalRead(HEXWALLET_NFC_PIN_VEN) != HIGH) return false;
       delay(20);
+      if (digitalRead(HEXWALLET_NFC_PIN_VEN) != HIGH) return false;
 
       uint8_t response[kNciMaxPayload];
       size_t response_size = 0;
+      uint8_t packet[kNciMaxPacket];
+      size_t size = 0;
+      // UM11495 section 6.1. A pending frame holds off CORE_RESET. Never
+      // credit a power-on notification to the reset requested below.
+      last_error = "PN7161 startup IRQ did not clear";
+      for (unsigned i = 0; i < 3 && irq_asserted(); ++i) {
+        if (!spi_read_packet(packet, sizeof(packet), &size, 0) ||
+            (packet[0] & 0xf0) != kNotificationPacket) return false;
+        delay(1);
+      }
+      if (irq_asserted()) return false;
 
       last_error = "CORE_RESET write failed";
       const uint8_t reset_payload[1] = {0x00};
@@ -283,33 +319,19 @@ namespace hexwallet
         return false;
       }
       last_error = "CORE_RESET response missing or invalid";
-      bool saw_reset_notification = false;
       if (!wait_for_response(kGidCore, kCoreResetOid, response, sizeof(response),
-                             &response_size, &saw_reset_notification,
-                             kNciResetTimeoutMs))
+                             &response_size, kNciResetTimeoutMs))
       {
         return false;
       }
-      if (response_size < 1 || response[0] != 0x00)
+      if (response_size != 1 || response[0] != 0x00)
         return false;
-      last_error = "CORE_RESET notification missing";
-      const uint32_t notification_started = millis();
-      uint8_t packet[kNciMaxPacket];
-      while (!saw_reset_notification && millis() - notification_started < kNciResetTimeoutMs)
-      {
-        size_t size = 0;
-        if (!spi_read_packet(packet, sizeof(packet), &size, kNciResetTimeoutMs))
-        {
-          break;
-        }
-        if (size >= 3 && size == static_cast<size_t>(packet[2]) + 3 &&
-            (packet[0] & 0x10) == 0 && (packet[0] & 0xe0) == kNotificationPacket &&
-            (packet[0] & 0x0f) == kGidCore && packet[1] == kCoreResetOid)
-        {
-          saw_reset_notification = true;
-        }
-      }
-      if (!saw_reset_notification)
+      last_error = "CORE_RESET notification missing or invalid";
+      // Trigger 02 = CORE_RESET_CMD, 00 = configuration retained, NXP ID 04.
+      if (!spi_read_packet(packet, sizeof(packet), &size, kNciResetTimeoutMs) ||
+          size < 8 || packet[0] != 0x60 || packet[1] != kCoreResetOid ||
+          packet[3] != 0x02 || packet[4] != 0 || packet[5] != 0x20 ||
+          packet[6] != 0x04 || size != 8U + packet[7])
         return false;
 
       last_error = "CORE_INIT failed";
@@ -320,7 +342,7 @@ namespace hexwallet
       {
         return false;
       }
-      if (response_size < 1 || response[0] != 0x00)
+      if (!supports_iso_dep(response, response_size))
         return false;
 
       last_error = "RF_DISCOVER_MAP failed";
@@ -332,7 +354,7 @@ namespace hexwallet
       {
         return false;
       }
-      if (response_size < 1 || response[0] != 0x00)
+      if (response_size != 1 || response[0] != 0x00)
         return false;
 
       last_error = "RF_DISCOVER failed";
@@ -343,7 +365,18 @@ namespace hexwallet
       {
         return false;
       }
-      return response_size >= 1 && response[0] == 0x00;
+      return response_size == 1 && response[0] == 0x00;
+    }
+
+    bool nci_initialize(bool poll = false)
+    {
+      if (nci_start(poll)) return true;
+      digitalWrite(HEXWALLET_NFC_PIN_VEN, LOW);
+      if (digitalRead(HEXWALLET_NFC_PIN_VEN) != LOW) pinMode(HEXWALLET_NFC_PIN_VEN, INPUT_PULLDOWN);
+#if defined(HEXWALLET_NFC_PIN_DWL_REQ)
+      if (digitalRead(HEXWALLET_NFC_PIN_DWL_REQ) != LOW) pinMode(HEXWALLET_NFC_PIN_DWL_REQ, INPUT_PULLDOWN);
+#endif
+      return false;
     }
 
     bool send_data_packet(uint8_t connection, bool chained, const uint8_t *data,
@@ -366,6 +399,7 @@ namespace hexwallet
     {
       if (polling_tags && read_status == NfcBackupStatus::Pending) finish_read(NfcBackupStatus::Controller);
       nfc_port_end_session();
+      digitalWrite(HEXWALLET_NFC_PIN_VEN, LOW);
       last_error = reason;
       state = NfcPortState::Error;
     }

@@ -110,8 +110,8 @@ try {
   if ($LASTEXITCODE -ne 0) { throw 'Catalog address derivation or capability lookup failed' }
   & 'build/chain-native/Release/chain_probe.exe' chain-selftest
   if ($LASTEXITCODE -ne 0) { throw 'chain_probe self-test failed' }
-  # Real BIP32/ECDSA is linked here, so this runs the device-only Zcash signer
-  # (t1 P2PKH and t3 P2SH-P2PK) instead of the stubbed host harness.
+  # Real BIP32/ECDSA, both transparent signers (ZEC v5 and ZERO v4),
+  # P2PKH and single-key P2SH-P2PK round trips and review consistency.
   & 'build/chain-native/Release/chain_probe.exe' zcash-sign-selftest
   if ($LASTEXITCODE -ne 0) { throw 'zcash sign self-test failed' }
   & 'build/chain-native/Release/chain_probe.exe' cosmos-sign-selftest

@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "Blake2b.h"
+#include "SensitiveValue.h"
 #include "WalletAltAddresses.h"
 #include "WalletConfig.h"
 #include "WalletSecurity.h"
@@ -27,6 +28,16 @@ namespace hexwallet
     constexpr size_t kP2shScriptSize = 23;
     constexpr uint8_t kZcashPayloadMagic[4] = {'Z', 'E', 'C', '4'};
     constexpr uint8_t kZcashPayloadMagicRedeem[4] = {'Z', 'E', 'C', '5'};
+
+    // The admitted subset has single-byte counts, empty scriptSigs and no
+    // shielded bundles. v4 has the larger fixed overhead (29 vs 25 bytes).
+    static_assert(kZcashMaxInputs < 253 && kZcashMaxOutputs < 253 && kZcashMaxScriptSize < 253,
+                  "Revisit CompactSize bounds for transparent transactions");
+    constexpr size_t kReviewHeaderSize = 4 + 4 + 4;
+    constexpr size_t kMaxUnsignedSize = 29 + kZcashMaxInputs * (36 + 1 + 4) +
+                                        kZcashMaxOutputs * (8 + 1 + kZcashMaxScriptSize);
+    constexpr size_t kMaxReviewSize = kReviewHeaderSize + kMaxUnsignedSize + 1 +
+        kZcashMaxInputs * (8 + 1 + kZcashMaxScriptSize + 4 + 1 + 4 + 1 + kZcashMaxRedeemScriptSize);
 
     struct Cursor
     {
@@ -203,18 +214,12 @@ namespace hexwallet
       return write_bytes(writer, &prefix, 1) && write_u64(writer, value);
     }
 
-    bool transparent_script(const uint8_t *script, size_t script_size)
+    bool output_address(const ZcashChainParams &chain, const ZcashOutput &output,
+                        char (&address)[kAddressTextSize])
     {
-      if (script == nullptr)
-        return false;
-      const bool p2pkh = script_size == kP2pkhScriptSize &&
-                         script[0] == 0x76 && script[1] == 0xa9 &&
-                         script[2] == 0x14 && script[23] == 0x88 &&
-                         script[24] == 0xac;
-      const bool p2sh = script_size == kP2shScriptSize &&
-                        script[0] == 0xa9 && script[1] == 0x14 &&
-                        script[22] == 0x87;
-      return p2pkh || p2sh;
+      return address_zcash_transparent_from_script(
+                 chain.p2pkh_version, chain.p2sh_version, output.script,
+                 output.script_size, address, sizeof(address)) == WalletError::Ok;
     }
 
     bool p2pkh_script(const uint8_t *script, size_t script_size)
@@ -681,7 +686,7 @@ namespace hexwallet
       for (size_t index = 0; ok && index < request.output_count; ++index)
       {
         const ZcashOutput &output = request.outputs[index];
-        ok = write_u64(&writer, output.value) &&
+        ok = output.script_size <= sizeof(output.script) && write_u64(&writer, output.value) &&
              write_compact_size(&writer, output.script_size) &&
              write_bytes(&writer, output.script, output.script_size);
       }
@@ -696,13 +701,48 @@ namespace hexwallet
       return ZcashError::Ok;
     }
 
+    // Reconstruct the exact bytes hashed by zcash_parse_review_payload. This
+    // catches changes that leave totals and displayed addresses unchanged.
+    ZcashError serialize_review(const ZcashSigningRequest &request,
+                                uint8_t (&payload)[kMaxReviewSize],
+                                size_t &wire_size, size_t &payload_size)
+    {
+      wire_size = kMaxUnsignedSize;
+      const ZcashError result = serialize_request(request, nullptr, nullptr, nullptr,
+                                                  payload + kReviewHeaderSize, &wire_size);
+      if (result != ZcashError::Ok) return result;
+      Writer writer{payload, sizeof(payload), 0};
+      const auto *magic = request.has_redeem_field ? kZcashPayloadMagicRedeem : kZcashPayloadMagic;
+      if (!write_bytes(&writer, magic, sizeof(kZcashPayloadMagic)) ||
+          !write_u32(&writer, request.chain.branch_id) ||
+          !write_u32(&writer, static_cast<uint32_t>(wire_size)))
+        return ZcashError::BufferTooSmall;
+      writer.position += wire_size;
+      if (!write_bytes(&writer, &request.input_count, 1)) return ZcashError::BufferTooSmall;
+      for (size_t index = 0; index < request.input_count; ++index)
+      {
+        const ZcashInput &input = request.inputs[index];
+        if (input.script_size > sizeof(input.script) || input.redeem_size > sizeof(input.redeem) ||
+            (!request.has_redeem_field && input.redeem_size))
+          return ZcashError::NonCanonical;
+        if (!write_u64(&writer, input.value) || !write_bytes(&writer, &input.script_size, 1) ||
+            !write_bytes(&writer, input.script, input.script_size) || !write_u32(&writer, input.account) ||
+            !write_bytes(&writer, &input.change, 1) || !write_u32(&writer, input.address_index) ||
+            (request.has_redeem_field && (!write_bytes(&writer, &input.redeem_size, 1) ||
+                                          !write_bytes(&writer, input.redeem, input.redeem_size))))
+          return ZcashError::BufferTooSmall;
+      }
+      payload_size = writer.position;
+      return ZcashError::Ok;
+    }
+
     bool derive_and_verify_key(const HdPrivateNode &master,
                                const ZcashInput &input, uint32_t coin_type,
                                uint8_t out_private[kPrivateKeySize],
                                uint8_t out_public[kCompressedPublicKeySize])
     {
       if (coin_type >= kHardenedOffset || input.account >= kHardenedOffset ||
-          input.change > 1 || input.address_index >= kHardenedOffset)
+          !zcash_transparent_change_valid(input.change) || input.address_index >= kHardenedOffset)
       {
         return false;
       }
@@ -771,6 +811,7 @@ namespace hexwallet
       const ZcashNetworkPolicy *policy = find_zcash_network_policy(chain.network_id);
       const NetworkSigningPolicy *signing = find_network_signing_policy(chain.network_id);
       if (!network || !policy || !signing || network->encoding != AddressEncoding::ZcashTransparent ||
+          network->derivation != DerivationStyle::Bip44 || network->bip_purpose != 44 ||
           policy->branch_id != chain.branch_id || network->derivation_coin_type != chain.derivation_coin_type ||
           network->alt_p2pkh_version != chain.p2pkh_version || network->alt_p2sh_version != chain.p2sh_version ||
           (signing->family != SighashFamily::ZcashZip244 && signing->family != SighashFamily::ZcashZip243)) return nullptr;
@@ -1135,6 +1176,7 @@ namespace hexwallet
     }
     ZcashSigningRequest parsed = {};
     parsed.chain = chain;
+    parsed.has_redeem_field = has_redeem_field;
     parsed.version = view.version;
     parsed.version_group_id = view.version_group_id;
     parsed.lock_time = view.lock_time;
@@ -1203,7 +1245,7 @@ namespace hexwallet
                      : ZcashError::Unsupported;
         }
       }
-      if (account >= kHardenedOffset || *change > 1 ||
+      if (account >= kHardenedOffset || !zcash_transparent_change_valid(*change) ||
           address_index >= kHardenedOffset)
       {
         return ZcashError::InvalidArgument;
@@ -1252,11 +1294,7 @@ namespace hexwallet
       output.value = view.outputs[index].value;
       output.script_size = static_cast<uint8_t>(view.outputs[index].script_size);
       memcpy(output.script, view.outputs[index].script, output.script_size);
-      if (!transparent_script(output.script, output.script_size) ||
-          address_zcash_transparent_from_script(
-              chain.p2pkh_version, chain.p2sh_version, output.script,
-              output.script_size, output.address, sizeof(output.address)) !=
-              WalletError::Ok)
+      if (!output_address(chain, output, output.address))
       {
         return ZcashError::Unsupported;
       }
@@ -1340,8 +1378,11 @@ namespace hexwallet
     for (size_t index = 0; index < request.output_count; ++index)
     {
       const ZcashOutput &output = request.outputs[index];
+      // Bind the address used for review to the exact script about to be signed.
+      char expected[kAddressTextSize];
       if (output.value > zcash_policy->max_zats ||
-          !transparent_script(output.script, output.script_size) ||
+          !output_address(request.chain, output, expected) ||
+          strncmp(expected, output.address, sizeof(expected)) != 0 ||
           !add_u64(output_total, output.value, &output_total))
       {
         return ZcashError::Unsupported;
@@ -1358,15 +1399,15 @@ namespace hexwallet
     {
       return ZcashError::FeePolicy;
     }
-    uint8_t unsigned_transaction[kZcashMaxTransactionSize];
-    size_t unsigned_size = sizeof(unsigned_transaction);
-    ZcashError result = serialize_request(request, nullptr, nullptr, nullptr,
-                                          unsigned_transaction, &unsigned_size);
-    if (result != ZcashError::Ok)
-    {
-      secure_zero(unsigned_transaction, sizeof(unsigned_transaction));
-      return result;
-    }
+    SensitiveValue<uint8_t[kMaxReviewSize]> payload;
+    size_t unsigned_size, payload_size;
+    ZcashError result = serialize_review(request, payload.get(), unsigned_size, payload_size);
+    if (result != ZcashError::Ok) return result;
+    uint8_t review_hash[kSha256Size];
+    if (!crypto_sha256(payload.get(), payload_size, review_hash)) return ZcashError::CryptoFailure;
+    if (!crypto_constant_time_equal(review_hash, request.request_hash, sizeof(review_hash)))
+      return ZcashError::NonCanonical;
+    const uint8_t *unsigned_transaction = payload.get() + kReviewHeaderSize;
     uint8_t signatures[kZcashMaxInputs][kZcashMaxScriptSigSize] = {};
     uint8_t signature_sizes[kZcashMaxInputs] = {};
     uint8_t public_keys[kZcashMaxInputs][kCompressedPublicKeySize] = {};
@@ -1380,7 +1421,6 @@ namespace hexwallet
         secure_zero(private_key, sizeof(private_key));
         secure_zero(signatures, sizeof(signatures));
         secure_zero(public_keys, sizeof(public_keys));
-        secure_zero(unsigned_transaction, sizeof(unsigned_transaction));
         return ZcashError::WrongWallet;
       }
       const uint8_t *script_code = request.inputs[index].script;
@@ -1411,13 +1451,11 @@ namespace hexwallet
       {
         secure_zero(signatures, sizeof(signatures));
         secure_zero(public_keys, sizeof(public_keys));
-        secure_zero(unsigned_transaction, sizeof(unsigned_transaction));
         return result == ZcashError::Ok ? ZcashError::BufferTooSmall : result;
       }
       signatures[index][der_size] = static_cast<uint8_t>(kSighashAll);
       signature_sizes[index] = static_cast<uint8_t>(der_size + 1);
     }
-    secure_zero(unsigned_transaction, sizeof(unsigned_transaction));
     result = serialize_request(request, signatures, signature_sizes, public_keys,
                                out_transaction, in_out_size);
     secure_zero(signatures, sizeof(signatures));
@@ -1849,8 +1887,44 @@ namespace hexwallet
     return passed;
   }
 
-  bool run_zcash_transaction_self_test()
+  // Round-trip both transaction versions with the same public test wallet.
+  // The host protocol test additionally compares every byte with independent
+  // ZIP-243/244 and BIP32/ECDSA implementations.
+  static bool verify_test_spend(const ZcashSigningRequest &request,
+                                const uint8_t *wire, size_t size,
+                                const uint8_t public_key[kCompressedPublicKeySize])
   {
+    const bool v5 = request.version == kZcashV5Version;
+    TxView view;
+    if (parse_transaction(wire, size, &view, true, v5 ? request.chain.branch_id : 0) != ZcashError::Ok ||
+        view.input_count != 1 || view.output_count != request.output_count)
+      return false;
+
+    const ZcashInput &input = request.inputs[0];
+    const uint8_t *tail = input.redeem_size ? input.redeem : public_key;
+    const size_t tail_size = input.redeem_size ? input.redeem_size : kCompressedPublicKeySize;
+    const uint8_t *script = view.inputs[0].script_sig;
+    if (!view.inputs[0].script_sig_size || script[0] < 2 || script[0] > kZcashMaxSignatureSize ||
+        1 + script[0] + 1 + tail_size != view.inputs[0].script_sig_size ||
+        script[script[0]] != kSighashAll || script[1 + script[0]] != tail_size ||
+        !crypto_constant_time_equal(script + 2 + script[0], tail, tail_size))
+      return false;
+
+    uint8_t digest[kSha256Size];
+    const ZcashError result = v5
+        ? zip244_sighash(request, wire, size, 0, digest)
+        : zcash_zip243_sighash_v4(wire, size, input.redeem_size ? input.redeem : input.script,
+                                  input.redeem_size ? input.redeem_size : input.script_size,
+                                  0, kSighashAll, input.value, request.chain.branch_id, digest);
+    const bool ok = result == ZcashError::Ok && verify_digest(public_key, digest, script + 1, script[0] - 1);
+    secure_zero(digest, sizeof(digest));
+    return ok;
+  }
+
+  static bool test_transparent_signing(const char *network_id, uint32_t coin_type, bool v5)
+  {
+    const ZcashNetworkPolicy *policy = find_zcash_network_policy(network_id);
+    if (!policy) return false;
     HdPrivateNode master = {};
     for (size_t index = 0; index < kPrivateKeySize; ++index)
     {
@@ -1858,20 +1932,20 @@ namespace hexwallet
       master.chain_code[index] = static_cast<uint8_t>(0x80 + index);
     }
     const uint32_t path[5] = {
-        44U | kHardenedOffset, 323U | kHardenedOffset, kHardenedOffset, 0, 0};
+        44U | kHardenedOffset, coin_type | kHardenedOffset, kHardenedOffset, 0, 0};
     HdPrivateNode current = master;
     bool derived = true;
     for (size_t depth = 0; depth < 5; ++depth)
     {
-      HdPrivateNode next;
-      if (hd_private_derive(&current, path[depth], &next) != WalletError::Ok)
+      SensitiveValue<HdPrivateNode> next;
+      if (hd_private_derive(&current, path[depth], &next.get()) != WalletError::Ok)
       {
         derived = false;
         secure_zero(&current, sizeof(current));
         break;
       }
       secure_zero(&current, sizeof(current));
-      current = next;
+      current = next.get();
     }
     uint8_t public_key[kCompressedPublicKeySize] = {};
     uint8_t hash[kRipemd160Size] = {};
@@ -1888,11 +1962,11 @@ namespace hexwallet
         0x8a, 0xbd, 0xaa, 0x52, 0x1c, 0xd1, 0xff, 0x2d, 0xee, 0x6f,
         0xac, 0x18, 0x71, 0x88, 0xac};
     ZcashSigningRequest request = {};
-    request.chain = {"zer", 0x1cb8, 0x1cbd, 0x7361707a, 323};
-    request.version = kZcashV4Version;
-    request.version_group_id = kZcashSaplingVersionGroupId;
+    request.chain = {network_id, 0x1cb8, 0x1cbd, policy->branch_id, coin_type};
+    request.version = v5 ? kZcashV5Version : kZcashV4Version;
+    request.version_group_id = v5 ? kZcashV5VersionGroupId : kZcashSaplingVersionGroupId;
     request.lock_time = 0;
-    request.expiry_height = 1000000;
+    request.expiry_height = v5 ? 4000000 : 1000000;
     request.input_count = 1;
     request.output_count = 2;
     request.inputs[0].value = 100000000;
@@ -1905,169 +1979,82 @@ namespace hexwallet
     request.outputs[1].value = 59999000;
     request.outputs[1].script_size = sizeof(kSecondScript);
     memcpy(request.outputs[1].script, kSecondScript, sizeof(kSecondScript));
-    request.input_total = 100000000;
-    request.output_total = 99999000;
-    request.fee = 1000;
-    request.estimated_vbytes = estimated_vbytes(request);
     static uint8_t signed_transaction[kZcashMaxTransactionSize];
-    size_t signed_size = sizeof(signed_transaction);
-    bool passed = derived &&
-                  zcash_sign_request(request, master, signed_transaction,
-                                     &signed_size) == ZcashError::Ok &&
-                  signed_size > 0 && signed_size < sizeof(signed_transaction);
+    auto parse = [&]() {
+      uint8_t payload[kMaxReviewSize];
+      size_t wire_size, payload_size;
+      const ZcashChainParams chain = request.chain;
+      return serialize_review(request, payload, wire_size, payload_size) == ZcashError::Ok &&
+             zcash_parse_review_payload(payload, payload_size, chain, &request) == ZcashError::Ok;
+    };
+    auto round_trip = [&]() {
+      size_t size = sizeof(signed_transaction);
+      return parse() && zcash_sign_request(request, master, signed_transaction, &size) == ZcashError::Ok &&
+             verify_test_spend(request, signed_transaction, size, public_key);
+    };
+    auto rejected = [&](ZcashError expected) {
+      memset(signed_transaction, 0xa5, sizeof(signed_transaction));
+      size_t size = sizeof(signed_transaction);
+      if (zcash_sign_request(request, master, signed_transaction, &size) != expected || size != 0)
+        return false;
+      for (uint8_t byte : signed_transaction)
+        if (byte != 0) return false;
+      return true;
+    };
+    bool passed = derived && round_trip();
     if (passed)
     {
-      TxView view;
-      passed = parse_transaction(signed_transaction, signed_size, &view, true) ==
-                   ZcashError::Ok &&
-               view.input_count == 1 && view.output_count == 2 &&
-               view.inputs[0].script_sig_size > 0;
-      if (passed)
-      {
-        const uint8_t *script_sig = view.inputs[0].script_sig;
-        const size_t script_sig_size = view.inputs[0].script_sig_size;
-        passed = script_sig_size > 35 && script_sig[0] >= 0x40 &&
-                 script_sig[0] <= 0x49 &&
-                 1 + script_sig[0] + 1 + 33 == script_sig_size &&
-                 script_sig[1 + script_sig[0]] == 33;
-        if (passed)
-        {
-          const uint8_t *der = script_sig + 1;
-          const size_t der_size = script_sig[0] - 1;
-          const uint8_t *pubkey = script_sig + 2 + script_sig[0];
-          uint8_t digest[kSha256Size];
-          passed = zcash_zip243_sighash_v4(
-                       signed_transaction, signed_size, input_script,
-                       sizeof(input_script), 0, kSighashAll,
-                       request.inputs[0].value, request.chain.branch_id,
-                       digest) == ZcashError::Ok &&
-                   verify_digest(pubkey, digest, der, der_size);
-          secure_zero(digest, sizeof(digest));
-        }
-      }
+      request.outputs[1].address[3] ^= 1;
+      passed = rejected(ZcashError::Unsupported);
+      request.outputs[1].address[3] ^= 1;
+      request.outputs[1].script[3] ^= 1;
+      passed = passed && rejected(ZcashError::Unsupported);
+      request.outputs[1].script[3] ^= 1;
+      request.chain.branch_id ^= 1;
+      passed = passed && rejected(ZcashError::Unsupported);
+      request.chain.branch_id ^= 1;
+      // Preserve the total and fee but redirect one zat between recipients.
+      ++request.outputs[0].value;
+      --request.outputs[1].value;
+      passed = passed && rejected(ZcashError::NonCanonical);
+      --request.outputs[0].value;
+      ++request.outputs[1].value;
+      request.inputs[0].sequence ^= 1;
+      passed = passed && rejected(ZcashError::NonCanonical);
+      request.inputs[0].sequence ^= 1;
+      request.has_redeem_field = true;
+      passed = passed && rejected(ZcashError::NonCanonical) && round_trip();
+      request.inputs[0].address_index = 1;
+      passed = passed && rejected(ZcashError::NonCanonical) && parse() && rejected(ZcashError::WrongWallet);
+      request.inputs[0].address_index = 0;
     }
     if (passed)
     {
-      ZcashSigningRequest p2sh = request;
-      uint8_t redeem[kZcashMaxRedeemScriptSize] = {0x21};
-      memcpy(redeem + 1, public_key, kCompressedPublicKeySize);
-      redeem[kZcashMaxRedeemScriptSize - 1] = 0xac;
-      uint8_t redeem_hash[kRipemd160Size] = {};
-      bool p2sh_ok = crypto_hash160(redeem, sizeof(redeem), redeem_hash);
-      if (p2sh_ok)
-      {
-        uint8_t *script = p2sh.inputs[0].script;
-        script[0] = 0xa9;
-        script[1] = 0x14;
-        memcpy(script + 2, redeem_hash, sizeof(redeem_hash));
-        script[22] = 0x87;
-        p2sh.inputs[0].script_size = static_cast<uint8_t>(kP2shScriptSize);
-        memcpy(p2sh.inputs[0].redeem, redeem, sizeof(redeem));
-        p2sh.inputs[0].redeem_size =
-            static_cast<uint8_t>(kZcashMaxRedeemScriptSize);
-        p2sh.estimated_vbytes = estimated_vbytes(p2sh);
-        size_t p2sh_size = sizeof(signed_transaction);
-        p2sh_ok = zcash_sign_request(p2sh, master, signed_transaction,
-                                     &p2sh_size) == ZcashError::Ok &&
-                  p2sh_size > 0;
-        TxView view = {};
-        if (p2sh_ok)
-        {
-          p2sh_ok = parse_transaction(signed_transaction, p2sh_size, &view,
-                                         true) == ZcashError::Ok &&
-                    view.input_count == 1 &&
-                    view.inputs[0].script_sig_size > 36;
-        }
-        if (p2sh_ok)
-        {
-          const uint8_t *script_sig = view.inputs[0].script_sig;
-          const size_t script_sig_size = view.inputs[0].script_sig_size;
-          p2sh_ok = script_sig[0] >= 0x40 && script_sig[0] <= 0x49 &&
-                    1 + script_sig[0] + 1 + kZcashMaxRedeemScriptSize ==
-                        script_sig_size &&
-                    script_sig[1 + script_sig[0]] == kZcashMaxRedeemScriptSize;
-          if (p2sh_ok)
-          {
-            const uint8_t *der = script_sig + 1;
-            const size_t der_size = script_sig[0] - 1;
-            const uint8_t *pushed = script_sig + 2 + script_sig[0];
-            uint8_t digest[kSha256Size];
-            p2sh_ok =
-                crypto_constant_time_equal(pushed, redeem, sizeof(redeem)) &&
-                zcash_zip243_sighash_v4(signed_transaction, p2sh_size, redeem,
-                                        sizeof(redeem), 0, kSighashAll,
-                                        p2sh.inputs[0].value,
-                                        p2sh.chain.branch_id,
-                                        digest) == ZcashError::Ok &&
-                verify_digest(public_key, digest, der, der_size);
-            secure_zero(digest, sizeof(digest));
-          }
-        }
-      }
-      passed = p2sh_ok;
-      secure_zero(redeem, sizeof(redeem));
-      secure_zero(redeem_hash, sizeof(redeem_hash));
-      clear_zcash_request(&p2sh);
+      ZcashInput &input = request.inputs[0];
+      input.redeem[0] = 0x21;
+      memcpy(input.redeem + 1, public_key, kCompressedPublicKeySize);
+      input.redeem[kZcashMaxRedeemScriptSize - 1] = 0xac;
+      input.redeem_size = kZcashMaxRedeemScriptSize;
+      input.script[0] = 0xa9;
+      input.script[1] = 0x14;
+      input.script[22] = 0x87;
+      input.script_size = kP2shScriptSize;
+      passed = crypto_hash160(input.redeem, input.redeem_size, input.script + 2) && round_trip();
+      input.script[5] ^= 1;
+      passed = passed && rejected(ZcashError::NonCanonical);
+      input.script[5] ^= 1;
+      input.redeem_size = 0;
+      passed = passed && rejected(ZcashError::WrongWallet);
+      input.redeem_size = kZcashMaxRedeemScriptSize;
+      input.change = 1;
+      passed = passed && parse() && rejected(ZcashError::WrongWallet);
     }
     if (passed)
     {
-      ZcashSigningRequest no_redeem = request;
-      uint8_t redeem[kZcashMaxRedeemScriptSize] = {0x21};
-      memcpy(redeem + 1, public_key, kCompressedPublicKeySize);
-      redeem[kZcashMaxRedeemScriptSize - 1] = 0xac;
-      uint8_t redeem_hash[kRipemd160Size] = {};
-      bool rejected = crypto_hash160(redeem, sizeof(redeem), redeem_hash);
-      if (rejected)
-      {
-        uint8_t *script = no_redeem.inputs[0].script;
-        script[0] = 0xa9;
-        script[1] = 0x14;
-        memcpy(script + 2, redeem_hash, sizeof(redeem_hash));
-        script[22] = 0x87;
-        no_redeem.inputs[0].script_size = static_cast<uint8_t>(kP2shScriptSize);
-        no_redeem.estimated_vbytes = estimated_vbytes(no_redeem);
-        size_t probe_size = sizeof(signed_transaction);
-        rejected =
-            zcash_sign_request(no_redeem, master, signed_transaction,
-                               &probe_size) == ZcashError::WrongWallet;
-      }
-      if (rejected)
-      {
-        ZcashSigningRequest wrong_hash = no_redeem;
-        memcpy(wrong_hash.inputs[0].redeem, redeem, sizeof(redeem));
-        wrong_hash.inputs[0].redeem_size =
-            static_cast<uint8_t>(kZcashMaxRedeemScriptSize);
-        wrong_hash.inputs[0].script[5] ^= 0x01;
-        wrong_hash.estimated_vbytes = estimated_vbytes(wrong_hash);
-        size_t probe_size = sizeof(signed_transaction);
-        rejected =
-            zcash_sign_request(wrong_hash, master, signed_transaction,
-                               &probe_size) == ZcashError::WrongWallet;
-        clear_zcash_request(&wrong_hash);
-      }
-      passed = rejected;
-      secure_zero(redeem, sizeof(redeem));
-      secure_zero(redeem_hash, sizeof(redeem_hash));
-      clear_zcash_request(&no_redeem);
-    }
-    // Wrong-wallet and fee-policy failure paths.
-    if (passed)
-    {
-      ZcashSigningRequest wrong = request;
-      wrong.inputs[0].script[3] ^= 0x01;
-      size_t wrong_size = sizeof(signed_transaction);
-      passed = zcash_sign_request(wrong, master, signed_transaction,
-                                  &wrong_size) == ZcashError::WrongWallet;
-    }
-    if (passed)
-    {
-      ZcashSigningRequest expensive = request;
-      expensive.outputs[1].value = 1;
-      expensive.output_total = 40000001;
-      expensive.fee = 59999999;
-      size_t expensive_size = sizeof(signed_transaction);
-      passed = zcash_sign_request(expensive, master, signed_transaction,
-                                  &expensive_size) == ZcashError::FeePolicy;
+      request.outputs[1].value = 1;
+      request.output_total = 40000001;
+      request.fee = 59999999;
+      passed = rejected(ZcashError::FeePolicy);
     }
     secure_zero(&master, sizeof(master));
     secure_zero(&current, sizeof(current));
@@ -2077,6 +2064,12 @@ namespace hexwallet
     secure_zero(signed_transaction, sizeof(signed_transaction));
     clear_zcash_request(&request);
     return passed;
+  }
+
+  bool run_zcash_transaction_self_test()
+  {
+    return test_transparent_signing("zec", 133, true) &&
+           test_transparent_signing("zer", 323, false);
   }
 
 }

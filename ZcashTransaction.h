@@ -105,6 +105,9 @@ struct ZcashSigningRequest {
   ZcashOutput outputs[kZcashMaxOutputs];
   uint8_t input_count;
   uint8_t output_count;
+  // Preserve ZEC4 vs ZEC5 even for all-P2PKH requests. The original envelope
+  // (including every prevout and path) must reproduce request_hash at signing.
+  bool has_redeem_field;
   uint64_t input_total;
   uint64_t output_total;
   uint64_t fee;
@@ -128,8 +131,8 @@ ZcashError zcash_parse_review_payload(const uint8_t *data, size_t size,
                                       const ZcashChainParams &chain,
                                       ZcashSigningRequest *out);
 
-// Sign every input and emit the network serialization. The caller must have
-// already shown the review and verified the approval code.
+// Sign only a parsed, approved request. Recheck the envelope hash and every
+// destination against its script. Failure clears the caller's output and size.
 ZcashError zcash_sign_request(const ZcashSigningRequest &request,
                               const HdPrivateNode &master,
                               uint8_t *out_transaction, size_t *in_out_size);
@@ -162,7 +165,7 @@ const char *zcash_error_text(ZcashError error);
 void clear_zcash_request(ZcashSigningRequest *request);
 // Host-safe: official ZIP-243 transparent vector plus parser failure paths.
 bool run_zcash_sighash_self_tests();
-// Device-only: full BIP32 derivation, ECDSA signing and round-trip parse.
+// Real BIP32/ECDSA backend: transparent ZEC v5 and ZERO v4 round trips.
 bool run_zcash_transaction_self_test();
 
 }  // namespace hexwallet

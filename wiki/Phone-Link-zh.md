@@ -128,6 +128,8 @@ ETH 和 SOL 的 `BEGIN_SIGN` 参数顺序为 `币种名长度(1) | ASCII 币种�
 HIVE、SUI、FIL、DOT、KSM）、15 Dash。完整 `BEGIN_SIGN` 应用请求（含应用头和网络标识）必须装入 16,384 字节链路载荷，各解析器还可能设置更低的交易长度上限。超限拒绝，绝不截断。
 审查有效期 120 秒。
 
+`zec` 和 `zer` 的 `ADDRESS` 返回钱包派生的 `t1` 地址及 BIP44 路径。`change=0` 用于收款，`1` 用于找零。两条链共用地址前缀，请核对币种编号，ZEC 为 `133`，ZERO 为 `323`。`kind=4` 从 [Zcash 载荷](Chain-Payloads-zh#zcash)读取每笔输入的路径。ZEC 的载荷和 v5 交易头均使用 NU8 `0x42e13092`。ZERO 使用载荷分支 `0x7361707a` 和 v4 交易头。
+
 kind 15 接收 `DAS2` 或 `DAS3` 载荷。两者都必须带每个输入的资助交易；`DAS3` 多一个 flags 字节，
 bit0 表示 InstantSend 意图。设备会显示这个声明，说明锁是它无法验证的 quorum 决定，并且两种情况
 签出的字节完全相同。见 [载荷格式](Chain-Payloads-zh#dash)。
@@ -153,6 +155,5 @@ bit0 表示 InstantSend 意图。设备会显示这个声明，说明锁是它�
 1. 身份密钥和手机固定公钥存在 NVS，不在安全芯片里。身份密钥泄漏后可以冒充"设备对手机"，但签不了名。
 2. 没有距离绑定。NFC 中继可以转发帧；但签名仍需要在显示真实收款信息的屏幕上物理按键。
 3. 配对码只有 6 位十进制，必须配合公钥指纹一起核对。
-4. PN7161 驱动按 NCI 的 CORE_RESET / CORE_INIT / RF_DISCOVER_MAP / RF_DISCOVER（NFC-A 被动监听，
-   106 kbps）实现，**尚未在硬件上验证**。上板前请用 EVK 和读卡器逐项核验。
+4. PN7161 的 NSS、IRQ、VEN、DWL_REQ 分别接 GPIO13、14、15、34。驱动检查 VEN 和 DWL_REQ，清理最多三条上电通知，再依次核对成功的 `CORE_RESET_RSP` 和本次复位对应的 NXP NCI 2.0 `CORE_RESET_NTF`。确认 `CORE_INIT_RSP` 的接口列表支持 ISO-DEP 后，才执行 `RF_DISCOVER_MAP` 和 `RF_DISCOVER`（NFC-A 被动监听，106 kbps）。初始化失败时请求拉低 VEN。射频、离场处理和读卡器互通仍需实测。[UM11495](https://www.nxp.com/docs/en/user-manual/UM11495.pdf) · [COM6 记录](validation#com6-bring-up)
 5. 无屏板永远不在链路上做审查，也没有"退回主机确认"这条路。

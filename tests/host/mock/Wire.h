@@ -7,6 +7,9 @@
 
 class TwoWire {
  public:
+  void setTimeOut(uint16_t) {}
+  bool end() { return true; }
+  void flush() {}
   bool begin(int sda, int scl, uint32_t frequency = 0) {
     (void)sda; (void)scl; (void)frequency; return true;
   }

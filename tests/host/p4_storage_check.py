@@ -3,9 +3,46 @@
 import hashlib
 import struct
 import sys
+import tempfile
 from pathlib import Path
 
 from littlefs import LittleFS, UserContext
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
+from check_p4_image import verify
+
+
+def check_rejected_images(build, flash_mib):
+    # Mutate copies only. Each rejection must come from the relevant guard,
+    # before the generic component digest check or any attempt to program.
+    with tempfile.TemporaryDirectory(dir=build) as directory:
+        scratch = Path(directory)
+        plan = (build / 'flash_args').read_text()
+        boot = (build / 'HexWallet.ino.bootloader.bin').read_bytes()
+        app = (build / 'HexWallet.ino.bin').read_bytes()
+        (scratch / 'HexWallet.ino.bin').write_bytes(app)
+
+        def rejected(reason, flags=plan, loader=boot, size=flash_mib):
+            (scratch / 'flash_args').write_text(flags)
+            (scratch / 'HexWallet.ino.bootloader.bin').write_bytes(loader)
+            try:
+                verify(scratch, size)
+            except ValueError as error:
+                if reason not in str(error):
+                    raise
+            else:
+                raise AssertionError('Accepted invalid Board 7 programming plan')
+
+        rejected('NOR size', size=32 if flash_mib == 8 else 8)
+        rejected('programming mode', flags=plan.replace('dio', 'qio'))
+        rejected('component programming', flags=plan + '\n0x9000 nvs.bin\n')
+        rejected('component programming', flags=plan.replace('0x10000', '0x9000'))
+        for offset in (2, 3, 15, 17):
+            damaged = bytearray(boot)
+            damaged[offset] ^= 1
+            rejected('requires DIO', loader=damaged)
+        (scratch / 'HexWallet.ino.bin').write_bytes(app[:20])
+        rejected('HexWallet.ino.bin requires DIO')
 
 
 class Flash(UserContext):
@@ -35,7 +72,7 @@ class Flash(UserContext):
 
 
 def volume(context):
-    return LittleFS(context=context, mount=False, block_count=6144, block_size=4096, block_cycles=512,
+    return LittleFS(context=context, mount=False, block_count=len(context.buffer) // 4096, block_size=4096, block_cycles=512,
                     read_size=128, prog_size=128, lookahead_size=128, cache_size=512, name_max=63)
 
 
@@ -78,7 +115,7 @@ def check_upgrade_ranges(build, memory, assets):
 
     assets_digest = hashlib.sha256(assets).digest()
     flags, *images = (build / 'flash_args').read_text().splitlines()
-    assert '--flash-size 32MB' in flags
+    assert f'--flash-size {len(memory) // 1024**2}MB' in flags
     written = []
     for line in images:
         addr, name = line.split()
@@ -104,9 +141,12 @@ def check_upgrade_ranges(build, memory, assets):
 def check(build):
     factory = (build / 'HexWallet.ino.merged.bin').read_bytes()
     assert len(factory) == 8 * 1024**2
-    memory = bytearray(b'\xff') * (32 * 1024**2)
+    flash_mib = 1 << ((build / 'HexWallet.ino.bootloader.bin').read_bytes()[3] >> 4)
+    check_rejected_images(build, flash_mib)
+    offset, length, chunks = {8: (0x7d0000, 0x20000, 1), 32: (0x800000, 0x1800000, 272)}[flash_mib]
+    memory = bytearray(b'\xff') * (flash_mib * 1024**2)
     memory[:len(factory)] = factory
-    assets = memoryview(memory)[len(factory):]
+    assets = memoryview(memory)[offset:offset + length]
     chip = Flash(assets)
     fs = volume(chip)
     fs.format()
@@ -114,10 +154,10 @@ def check(build):
     old, new = table(3), table(64)
     with fs.open('tokens', 'wb') as file:
         file.write(old)
-    # Exercise addresses on both sides of 0x1000000 with independently verifiable data.
+    # On the 32 MiB board, span both sides of the 24-bit address boundary.
     chunk = bytes(range(256)) * 256
     with fs.open('catalog-data', 'wb') as file:
-        for i in range(272):
+        for i in range(chunks):
             file.write(struct.pack('<I', i) + chunk[4:])
     fs.unmount()
     assert read_table(chip) == old
@@ -140,20 +180,24 @@ def check(build):
         initial[start + mid:start + len(data)] = data[mid:]
         assert read_table(replay) in (old, new)
     assert read_table(replay) == new
-    assert memory[:len(factory)] == factory
+    assert memory[:offset] == factory[:offset] and memory[offset + length:] == factory[offset + length:]
     check_upgrade_ranges(build, memory, assets)
-    # Factory programming also stops at the assets boundary. It erases the old NVS range.
+    # A merged image covers the small board's assets. Only component writes
+    # preserve them during migration. Verify the data before simulating erasure.
     before = hashlib.sha256(assets).digest()
-    memory[:len(factory)] = factory
-    assert hashlib.sha256(assets).digest() == before
     assert read_table(chip) == new
     fs.mount()
     with fs.open('catalog-data', 'rb') as file:
-        for i in range(272):
+        for i in range(chunks):
             assert file.read(len(chunk)) == struct.pack('<I', i) + chunk[4:]
         assert not file.read(1)
     fs.unmount()
-    print(f'24 MiB LittleFS simulation passed: 17 MiB readback, {2 * len(chip.journal)} interrupted writes, '
+    memory[:len(factory)] = factory
+    if flash_mib == 8:
+        assert assets == b'\xff' * length
+    else:
+        assert hashlib.sha256(assets).digest() == before and read_table(chip) == new
+    print(f'{flash_mib} MiB NOR simulation passed: {chunks * len(chunk)} bytes read, {2 * len(chip.journal)} interrupted writes, '
           'migration with retained NVS/SPIFFS/keys, both OTA slot ranges and factory programming')
 
 

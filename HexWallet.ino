@@ -51,6 +51,11 @@ SET_LOOP_TASK_STACK_SIZE(HEXWALLET_LOOP_TASK_STACK_SIZE);
 #include "ZcashTransaction.h"
 #include "src/EcdsaCurve.h"
 
+#if HEXWALLET_BOARD == HEXWALLET_BOARD_ESP32P4_EINK
+#include "P4Storage.h"
+#include <esp_psram.h>
+#endif
+
 namespace {
 
 bool display_available = false;
@@ -247,6 +252,20 @@ void setup() {
   Serial.enableReboot(false);
 #endif
   Serial.begin(115200);
+#if HEXWALLET_BOARD == HEXWALLET_BOARD_ESP32P4_EINK
+  if (hexwallet::p4_storage_status() != hexwallet::P4StorageStatus::Ready) {
+    Serial.print("FATAL: ");
+    Serial.println(hexwallet::p4_storage_message());
+    return;
+  }
+  Serial.println(hexwallet::p4_storage_message());
+  if (!esp_psram_is_initialized() || esp_psram_get_size() == 0) {
+    Serial.println("FATAL: P4 PSRAM unavailable, check U1 pads 59 and 67");
+    return;
+  }
+  Serial.print("INFO: PSRAM bytes=");
+  Serial.println(esp_psram_get_size());
+#endif
   if (!hexwallet::random_init_at_boot()) {
     Serial.println(
         "FATAL: hardware entropy unavailable; wallet services disabled");
@@ -308,11 +327,11 @@ void setup() {
     Serial.println("WARN: custom token table not available");
   }
 
-  security_ready = true;
   if (!hexwallet::wallet_cli_init(display_available)) {
     Serial.println("FATAL: authenticated CLI initialization failed");
-    security_ready = false;
+    return;
   }
+  security_ready = true;
   if (!hexwallet::wallet_link_service_init()) {
     Serial.println("WARN: phone link identity/pairing store unavailable; "
                    "NFC/USB requests disabled");

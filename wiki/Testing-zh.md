@@ -111,19 +111,41 @@ XRP/Kaspa 的 `chain_probe signing-audit all` 使用真实密码库，覆盖 22/
 
 上述用例验证各自的代码路径。Ryo 和 Zano 的隔离节点付款回执列在下文。MCU 上的最坏执行时间、worker 栈高水位、实板断电恢复与独立安全审计仍待实测。
 
+## Zcash 与 ZERO
+
+按[主机检查](https://github.com/blueokanna/HexWallet/blob/main/README_CN.md#主机检查)构建原生探针并安装锁定版本的 Node 依赖。首次运行需获取 [Zcash 官方测试向量](https://github.com/zcash/zcash-test-vectors/tree/78321beacb0e0477e33cd002b56585a107c2708c)。运行时请启用 Python 断言。
+
+```powershell
+$ref = 'build/ledger-tests/zcash-reference'
+git init $ref
+git -C $ref fetch --depth 1 https://github.com/zcash/zcash-test-vectors.git 78321beacb0e0477e33cd002b56585a107c2708c
+git -C $ref checkout --detach FETCH_HEAD
+$env:PYTHONPATH = (Resolve-Path $ref).Path
+$env:NODE_PATH = (Resolve-Path tests/host/protocol-oracles/node_modules).Path
+$probe = 'build/chain-native/Release/chain_probe.exe'
+& $probe zcash-sign-selftest
+python tests/host/zcash_protocol_check.py $probe
+```
+
+- **地址派生**使用 `unified_address.json` 内 12 个账户的 36 个 P2PKH 接收器核对 `t1` 地址。这里只验证透明部分。另用带口令的公开 BIP39 种子复验 4 个地址。每条链都核对 7 条有效路径和 4 条无效路径的手机回复与显示回调，包含账户和索引同时取上限 `2^31 − 1` 的情况。
+- **审阅与签名**对照 ethers 和 ZIP-244/243 参考实现逐字节检查交易。在包含 0、1、8 个 P2SH 输入的三种情况下，分别填满 8 个输入和 16 行审阅。第 9 个输入或第 17 行必须被拒绝。用例还覆盖两种载荷布局、收款与找零子密钥、取消、超时和 NFC 离场。任一分支字段过期或两者同时过期都必须在批准前拒绝。原生自检还会改动已审阅字段，确认拒签时清空输出缓冲区。
+- **离线重放**逐字节复现 `tests/host/protocol-oracles/zcash-nu8-regtest.json` 中的两笔签名付款。同一助记词换用另一 BIP39 口令后，请求哈希应保持一致，签名器应返回 `WrongWallet`，签名输出为 0 字节。另用主网高度 3,706,853 的 388 字节 NU8 交易复核 RPC 顺序，交易 ID 应为 `6042e21e38ab33697492f800805a0ad7fb89fa29f5e6ee3267831521a475e4b7`。
+- **收款界面**通过 `tests/host/ui_check.ps1` 验证。中英文 LVGL 测试依次切换 `zec` 和 `zer`，核对网络、地址和路径标签，并在滚动前后用 quirc 直接解码最终的单色屏幕画面。两条链都使用公开测试钱包的账户 0、收款分支、索引 0。
+
+节点验收使用相同参考依赖，在可同时启动探针和节点的环境执行 `python tests/host/zcash_ledger_check.py <chain_probe> zec <zebrad>`。[Zebra 8.0.1](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.1) 提供 Linux 二进制包。在开启 Windows 互操作的 WSL 中，可传入挂载的 Windows 探针路径和 Linux 版 `zebrad`。脚本启动隔离 regtest，检查高度 104 到 105 的 NU7、NU8 分支切换，并逐字节核对两笔已确认交易。ZERO v4 使用 `zer <zerod>` 参数及其官方参数文件。[回执和环境](validation) · [载荷](Chain-Payloads-zh#zcash)
+
+**测试凭据全部公开，切勿向测试地址转账。** 实卡托管和物理批准仍需单独验收。
+
 ## 显示与本地批准
 
 `ui_check.ps1` 使用已应用补丁的 LVGL 9.5.0、固件 `TrustAnchor.cpp` 和 Mbed TLS 3.6.5。测试程序提供确定性随机数并模拟显示就绪状态，按顺序遍历 LVGL 标签，核对审阅摘要和可见校验码。测试还覆盖翻页、默认聚焦拒绝、同一输入设备长按 750 毫秒、显示就绪检查和授权单次消费。
 
 回归测试直接在当前页面修改金额、隐藏收款地址或替换校验码，三种情况均无法授权。拒绝后恢复原金额或收款地址，原凭据仍然失效。另一个用例在长按完成后、配对回调执行前修改指纹末位，回调收到拒绝结果。
 
-MSVC Release 和 Clang 22 ASan/UBSan 各通过 12 项测试。两套构建在 66 个状态下生成的 132 帧双语画面逐字节一致。ZXing 在每种语言的三个滚动位置均解出预期收款地址。复现时按[字体说明](https://github.com/blueokanna/HexWallet/blob/main/assets/fonts/README.md)准备字体，设置 `HEXWALLET_LVGL_DIR`，在能调用 Ninja 与 clang-cl 的 x64 Visual Studio 开发者 PowerShell 中执行以下命令。
+MSVC Release 和 Clang 22 ASan/UBSan 各通过 17 项测试。两套构建在 66 个状态下生成的 132 帧双语画面逐字节一致。ZXing 在每种语言的三个滚动位置均解出预期收款地址。复现时按[字体说明](https://github.com/blueokanna/HexWallet/blob/main/assets/fonts/README.md)准备字体，设置 `HEXWALLET_LVGL_DIR`，在能调用 Ninja 与 clang-cl 的 x64 Visual Studio 开发者 PowerShell 中执行以下命令。
 
 ```powershell
 ./tests/host/ui_check.ps1
-$rt = Join-Path ((clang-cl --print-resource-dir).Trim()) 'lib/windows'
-$env:LIB = "$rt;$env:LIB"
-$env:PATH = "$rt;$env:PATH"
 $san = '-fsanitize=address,undefined -fno-sanitize-recover=all'
 cmake -S tests/host/ui -B build/ui-sanitized22 -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo `
   -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl "-DLVGL_SOURCE_DIR=$env:HEXWALLET_LVGL_DIR" `
@@ -134,6 +156,23 @@ ctest --test-dir build/ui-sanitized22 --output-on-failure
 python -m pip install Pillow==12.3.0 zxing-cpp==2.3.0
 python tests/host/ui/export_panel.py build/ui-test/panel-frames build/gallery --compare build/ui-sanitized22/panel-frames
 ```
+
+## 7 号板启动与存储
+
+`p4_boot_8m` 和 `p4_boot_32m` 通过模拟 ESP-IDF 接口调用固件启动钩子，覆盖容量不符、识别异常、分区缺失或重复、偏移错误、两个运行槽及 NVS 错误。板级测试还覆盖按住按键、组合键、提前确认、过期画面、RESET 与 BUSY 故障、SPI 片选。PN7161 测试注入残留通知、异常 NCI 响应和 GPIO 故障。
+
+三项 `p4_probe_*` 测试通过模拟 USB 与 GPIO 运行 SRAM 探针，核对五键按下与释放、消抖、外设隔离、片选及 RESET、BUSY 故障下的命令字节。`p4_rom_check.ps1` 使用内存中的 ROM 寄存器模型检查芯片身份、校准字、寄存器回读、Flash ID 和复位顺序，同时检查构建和探针脚本是否拒绝错误参数。
+
+[构建两种布局](Build-and-Flash-zh#flash-分区)后，使用以下命令在本地检查。测试使用模拟外设与 NOR，全程不打开串口。
+
+```powershell
+./tests/host/p4_rom_check.ps1
+python -m pip install littlefs-python==0.19.0
+python tests/host/p4_storage_check.py build/hexwallet-p4-v3-8mb-usb-n16c355
+python tests/host/p4_storage_check.py build/hexwallet-p4-v3
+```
+
+每种布局模拟 46 次擦写中断，检查两个 OTA 槽边界，验证组件迁移保留 NVS、SPIFFS、密钥和资源分区。32 MiB 测试跨越 24 位地址边界回读 17 MiB。实板验收仍须覆盖独立冷启动、供电与屏座波形、可见图像、实体按键、射频及实卡认证交易。可先用 [SRAM 探针](../tools/p4_ram_probe/README.md)单独检查按键。
 
 ## 独立审计夹具
 

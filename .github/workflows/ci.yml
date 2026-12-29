@@ -282,6 +282,8 @@ jobs:
       - name: P4 worker and signing orchestration compile check
         shell: pwsh
         run: |
+          powershell -ExecutionPolicy Bypass -File tests/host/p4_rom_check.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           powershell -ExecutionPolicy Bypass -File tests/host/p4_runtime_compile_check.ps1
 
       - name: Board port compile check (all board profiles)
@@ -404,13 +406,34 @@ jobs:
         if: matrix.board != 7
         run: python3 tools/check_esp32_image.py build/ci-${{ matrix.profile }} ${{ matrix.profile }}
 
-      - name: Compile the production PCB layout for P4 v3
+      - name: Compile both P4 v3 diagnostic layouts
         if: matrix.board == 7
         shell: pwsh
-        run: ./tools/build_p4_board.ps1 -ArduinoCli "$HOME/bin/arduino-cli"
+        run: |
+          ./tools/build_p4_board.ps1 -ArduinoCli "$HOME/bin/arduino-cli" -FlashSizeMiB 32 -Ssd1680
+          ./tools/build_p4_board.ps1 -ArduinoCli "$HOME/bin/arduino-cli" -FlashSizeMiB 8 -UsbSerialJtag -E029A01N16C355
+
+      - name: Verify P4 NVS startup calls and SRAM probe images
+        if: matrix.board == 7
+        shell: pwsh
+        run: |
+          $tools = "$HOME/.arduino15/packages/esp32/tools"
+          $objdump = "$tools/esp-rv32/2610/bin/riscv32-esp-elf-objdump"
+          foreach ($build in 'build/hexwallet-p4-v3', 'build/hexwallet-p4-v3-8mb-usb-n16c355') {
+            $calls = @(& $objdump -d --disassemble=initArduino "$build/HexWallet.ino.elf" | Select-String 'nvs_flash_init')
+            if ($LASTEXITCODE -or $calls.Count -ne 2 -or ($calls | Where-Object { $_ -notmatch '<__wrap_nvs_flash_init>' })) {
+              throw "Unexpected NVS startup calls in $build"
+            }
+          }
+          ./tools/p4_ram_probe/build.ps1 -EspTools $tools
+          ./tools/p4_ram_probe/build.ps1 -EspTools $tools -Ssd1680
+          ./tools/p4_ram_probe/build.ps1 -EspTools $tools -HinkE029A01
+          ./tools/p4_ram_probe/build.ps1 -EspTools $tools -E029A01N16C355
+
       - name: Check Board 7 data retention and interrupted file writes
         if: matrix.board == 7
         run: |
           python -m venv build/littlefs-test
           build/littlefs-test/bin/python -m pip install --only-binary=:all: littlefs-python==0.19.0
           build/littlefs-test/bin/python tests/host/p4_storage_check.py build/hexwallet-p4-v3
+          build/littlefs-test/bin/python tests/host/p4_storage_check.py build/hexwallet-p4-v3-8mb-usb-n16c355

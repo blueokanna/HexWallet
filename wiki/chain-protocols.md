@@ -490,33 +490,30 @@ P2SH 多签花费（设备只持有一把钥匙）。
 
 ### Zcash (ZEC) and ZERO (ZER)
 
-Zcash mainnet activated NU7 at height 3,543,405 and retired every v4 transaction.
-For `coin_id=zec`, phone-link kind `4` takes a transparent v5 transaction with
-version group `0x26a7270a` and consensus branch `0x77190ad9`. The branch must
-match in the envelope and the transaction header. The device derives coin type
-133, reviews t1/t3 outputs and returns the signed v5 wire bytes. The empty Sapling
-and Orchard bundles encode as three zero counts. The transparent supply cap is
-21,000,000 ZEC. [ZIP 259](https://zips.z.cash/zip-0259) · [ZIP 225](https://zips.z.cash/zip-0225) · [ZIP 244](https://zips.z.cash/zip-0244)
+Zcash mainnet activated [NU8](https://zips.z.cash/zip-0280) at height 3,685,000.
+For phone-link kind `4`, select the network by ID. Both chains use the same
+Base58Check version bytes, so the address prefix alone cannot identify the network.
 
-ZERO (`zer`) is the second entry on that engine and the reason it takes its
-parameters from the network profile instead of the file. ZERO is a Zcash fork
-(zerocurrency.io; node at github.com/zerocurrencycoin/Zero) whose mainnet
-`chainparams.cpp` uses the **same** transparent version bytes `0x1cb8`/`0x1cbd`
-and the same base58 alphabet, so an address looks like Zcash's; what differs is
-the consensus branch id. Its `consensus/upgrades.cpp` table runs Sprout →
-Overwinter (`0x6f76727a`) → Sapling/Cosmos (`0x7361707a`) → Blossom
-(`0x2bb40e60`), and `chainparams.cpp` leaves Blossom at
-`NO_ACTIVATION_HEIGHT`, so the active epoch after height 620450 is COSMOS and the
-sighash branch id is `0x7361707a`. Coin type 323 per SLIP-0044, transparent cap
-17,000,000 ZER. The network self-test asserts that the two chains share address
-bytes but **not** branch ids — pairing one chain's addresses with the other's
-branch id produces a signature no node accepts, which is exactly the kind of
-mistake that survives a "it signed something" test.
+| Network | BIP44 coin type | Transaction | Branch | Amount cap |
+| --- | ---: | --- | --- | ---: |
+| `zec` | 133 | [v5](https://zips.z.cash/zip-0225), group `0x26a7270a`, [ZIP-244](https://zips.z.cash/zip-0244) | `0x42e13092` in envelope and header | 21,000,000 ZEC |
+| `zer` | 323 | [ZERO](https://github.com/zerocurrencycoin/Zero) v4, group `0x892f2085`, [ZIP-243](https://zips.z.cash/zip-0243) | COSMOS `0x7361707a` in envelope | 17,000,000 ZER |
 
-Shielded (z/zs) addresses are out of scope for both chains: spending from the
-shielded pool needs the Sapling proving and note-tracking machinery, and a
-device that cannot see the note cannot honestly claim to have reviewed the
-spend. This is the same boundary Ledger and Trezor draw for Zcash.
+The receive command derives `m/44'/coin'/account'/change/index` using BIP32.
+`change` is `0` for receiving or `1` for change. Account and index are below `2^31`.
+A `t1` address encodes `0x1cb8 || HASH160(compressed secp256k1 public key)`.
+A `t3` address encodes `0x1cbd || HASH160(redeem script)`. Both use the first
+four bytes of double SHA-256 as the checksum. The device returns `t1` for
+`ADDRESS` and decodes both types for output review. NU8 leaves those paths and
+addresses unchanged. Unified Addresses and shielded transfers are unsupported.
+
+ZEC requires the current branch in both fields, including for a `ZEC4` envelope.
+The three Sapling and Orchard counts in the v5 wire format must be zero.
+The phone must verify previous outputs, the network and expiry against a node.
+The firmware computes the fee from the supplied prevout amounts, checks the
+input keys and compares a fresh serialization of the entire envelope against
+the SHA-256 recorded at parsing. It also reconstructs every displayed destination
+from the output script before signing.
 
 Signed inputs are t1 P2PKH and t3 P2SH whose redeem script is exactly
 `<0x21> <33-byte compressed pubkey> OP_CHECKSIG` holding this wallet's key. For a
@@ -527,8 +524,8 @@ For both formats the scriptSig is
 bigger scriptSig (151 vbytes per input instead of 149). The device re-hashes the
 redeem script against the prevout hash and re-derives the key, so a t3 address
 can only be spent by the key its script commits to. Every P2SH input is also
-rendered as `P2SH INPUT <t3 address>` on the trusted display; a review that
-cannot show all of them is refused rather than signed partially blind.
+rendered as `P2SH INPUT <t3 address>` on the trusted display. The device
+refuses requests with more than 8 inputs or more than 16 combined output and P2SH input rows.
 
 Refused: P2SH multisig or any other redeem form, a t3 prevout without its redeem
 script (`ZEC4` cannot express one), a canonical redeem script belonging to
@@ -548,25 +545,29 @@ input_count * { u64 value, u8 script_size + scriptPubKey,
                 [, u8 redeem_size + redeem script] }
 ```
 
-`tests/host/zcash_protocol_check.py` drives the phone approval path with two inputs
-in each transaction, one P2PKH and one P2SH-P2PK. It compares every signed byte
-with `zcash-test-vectors` serialization, ZIP-244 or ZIP-243 digests, and ethers
-BIP32/ECDSA. The signed and unsigned ZEC transactions have the same ZIP-244
-transaction ID, verified against the reference implementation. The regression
-also covers the display limit and refusal of a ZEC v4 transaction carrying the NU7 branch.
+`tests/host/zcash_protocol_check.py` checks the transparent P2PKH receivers in the
+official Zcash vectors and compares the phone `ADDRESS` response with the display
+callback and independent derivation. Mixed P2PKH and P2SH-P2PK spends are compared
+byte for byte with `zcash-test-vectors` serialization, ZIP-244 or ZIP-243 digests
+and ethers BIP32/ECDSA. The signed and unsigned ZEC transactions must have the same
+ZIP-244 transaction ID. A mined NU8 transaction from mainnet block 3,706,853
+checks RPC byte order. Negative cases include ZEC v4, the retired NU7 branch
+`0x77190ad9` in either or both fields, a mismatched network and incomplete reviews.
 
 For historical NU6.2, `tests/host/protocol-oracles/zcash-nu62.json` preserves the two full
 transactions produced by the public-key fixture in commit `06597624`. The reference script
 independently derives the child key, computes ZIP-243, signs with ethers and compares all
 245 P2PKH bytes and 247 P2SH-P2PK bytes. The current ZEC phone path rejects both historical requests.
 
-`tests/host/zcash_ledger_check.py <chain_probe> zec <zebrad>` checks ZEC NU7 with Zebra
-v7.1.0. Run it with `zer <zerod>` for ZERO v4. Both use the same Python and Node reference
+`tests/host/zcash_ledger_check.py <chain_probe> zec <zebrad>` checks the transition from
+NU7 at private height 104 to NU8 at 105 with [Zebra 8.0.1](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.1).
+Run it with `zer <zerod>` for ZERO v4. Both use the same Python and Node reference
 dependencies as the byte comparisons. ZERO v4.0.0 needs the three official Sapling/Sprout
 parameter files in its platform's `ZcashParams` directory. Each test starts a private regtest
 node, mines a mature transparent output, submits two transactions approved through the
 phone callback and verifies the mined payment amounts and scripts. The second transaction
-spends both a P2PKH and a P2SH-P2PK output. ZEC uses branch `77190ad9` and ZERO `7361707a`.
+spends both a P2PKH and a P2SH-P2PK output. For ZEC, both transaction IDs must
+match the node before and after signing. [Test setup](Testing#zcash-and-zero) · [Receipts](validation)
 
 `run_zcash_sighash_self_tests()` pins official ZIP-243 vector 3, the
 published `zcash-test-vectors` rows, and a P2SH `scriptCode` digest produced by a
@@ -574,9 +575,10 @@ separate Python BLAKE2b implementation of ZIP-243 that first reproduces the
 official vector byte for byte. The redeem/address binding rule is additionally
 pinned on the host with synthetic key material. The full signer also runs on the
 host with real BIP32/ECDSA through `chain_probe zcash-sign-selftest`
-(`tests/host/build_chain_native.ps1`): it signs a t3 spend, re-parses it, checks
-the scriptSig is exactly `push(sig) push(redeem)` and verifies the DER signature
-against the redeem `scriptCode`.
+(`tests/host/build_chain_native.ps1`). It checks both envelopes, reparses the
+signed transactions and verifies each DER signature against the appropriate
+digest for ZEC or ZERO. Changing a reviewed amount, script, address, path or
+sequence must produce no signed bytes.
 
 | Chain | Encoding | Path |
 | --- | --- | --- |
@@ -587,7 +589,8 @@ against the redeem `scriptCode`.
 | TON | v4R2 user-friendly address of the ed25519 public key | `m/44'/607'/0'/0'/index'` |
 | DCR | base58check `0x073f` of RIPEMD160(BLAKE256(pubkey)) | `m/44'/42'/0'/0/index` |
 | CKB | bech32 `ckb` + `0x01 0x00` + blake160(pubkey) | `m/44'/309'/0'/0/index` |
-| ZEC | t1/t3 base58check `0x1cb8`/`0x1cbd` | `m/44'/133'/0'/0/index` |
+| ZEC | `t1` Base58Check `0x1cb8`, `t3` script hash `0x1cbd` | `m/44'/133'/account'/change/index` |
+| ZER | `t1` Base58Check `0x1cb8`, `t3` script hash `0x1cbd` | `m/44'/323'/account'/change/index` |
 | ADA | Ledger CIP-1852 base address | `m/1852'/1815'/account'/role/index` |
 | HIVE | `"STM" + base58(pubkey ‖ RIPEMD160(pubkey)[0..3])` | `m/44'/3054'/0'/0/index` |
 | ICP | `SHA-224(pubkey) ‖ 0x02` as dash-grouped base32 with a CRC-32 prefix | `m/44'/223'/0'/0'/index'` |

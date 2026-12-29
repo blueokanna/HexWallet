@@ -520,7 +520,7 @@ SIGN is the compiled catalog's code capability, not node acceptance, complete pr
 | yenten | YTN / Yenten | — | UNMAPPED | No explicit native-network mapping |
 | yerbas | YERB / Yerbas | — | UNMAPPED | No explicit native-network mapping |
 | zano | ZANO / Zano | zano | ADDRESS | CryptoNote Zx address (prefix 0xc5); receive/address verification only - review and signing are not enabled |
-| zcash | ZEC / Zcash | zec | SIGN | NU7 v5 transparent ZIP-244 review and signing |
+| zcash | ZEC / Zcash | zec | SIGN | NU8 v5 transparent ZIP-244 review and signing (P2PKH and single-key P2SH-P2PK inputs) |
 | zclassic | ZCL / Zclassic | — | UNMAPPED | No explicit native-network mapping |
 | zenprotocol | ZP / Zen Protocol | — | UNMAPPED | No explicit native-network mapping |
 | zentcash | ZTC / Zent Cash | — | UNMAPPED | No explicit native-network mapping |

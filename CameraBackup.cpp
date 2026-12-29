@@ -3,6 +3,7 @@
 
 #if defined(ARDUINO_ARCH_ESP32) && defined(CONFIG_IDF_TARGET_ESP32P4) && defined(HEXWALLET_CAMERA_SCCB_SDA) && defined(HEXWALLET_CAMERA_DPHY_LDO_CHANNEL)
 #include "WalletBoardPort.h"
+#include "WalletSharedI2c.h"
 #include "WalletSecurity.h"
 #include "WalletWorker.h"
 #include "CameraDecode.h"
@@ -32,6 +33,7 @@ CameraRead outcome;
 char result[65];
 
 struct Capture {
+  Wire1Lease lease;
   esp_sccb_io_handle_t io{};
   esp_cam_sensor_device_t *sensor{};
   esp_ldo_channel_handle_t ldo{};
@@ -86,7 +88,7 @@ bool frame_error(esp_cam_ctlr_handle_t, const esp_cam_ctlr_error_event_data_t *,
 CameraRead capture_frame(Capture &c) {
   CameraInfo id{};
   i2c_master_bus_handle_t bus{};
-  if (board_camera_probe(&id) != CameraProbeState::PresentUnverified ||
+  if (board_camera_probe(c.lease, &id) != CameraProbeState::PresentUnverified ||
       i2c_master_get_bus_handle(1, &bus) != ESP_OK) return CameraRead::Unavailable;
   sccb_i2c_config_t control{};
   control.device_address = id.sccb_address;

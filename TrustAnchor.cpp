@@ -18,20 +18,7 @@
 #include <esp_efuse_table.h>
 #include <esp_flash_encrypt.h>
 #if HEXWALLET_BOARD == HEXWALLET_BOARD_ESP32P4_EINK
-#include <atomic>
-#include <nvs_flash.h>
-namespace {
-std::atomic<bool> wallet_nvs_initialized{false};
-}
-extern "C" esp_err_t __real_nvs_flash_init();
-extern "C" esp_err_t __wrap_nvs_flash_init() {
-  const esp_err_t status = __real_nvs_flash_init();
-  wallet_nvs_initialized.store(status == ESP_OK);
-  if (status == ESP_ERR_NVS_NO_FREE_PAGES ||
-      status == ESP_ERR_NVS_NEW_VERSION_FOUND)
-    return ESP_ERR_INVALID_STATE;
-  return status;
-}
+#include "P4Storage.h"
 #endif
 #if CONFIG_SECURE_BOOT_V2_ENABLED && CONFIG_SECURE_SIGNED_APPS_RSA_SCHEME
 #include <esp_secure_boot.h>
@@ -202,7 +189,7 @@ bool board_credential_storage_ready() {
     CONFIG_SECURE_BOOT && CONFIG_SECURE_SIGNED_APPS_RSA_SCHEME &&              \
     CONFIG_SECURE_FLASH_ENCRYPTION_MODE_RELEASE &&                             \
     !CONFIG_ESP_COREDUMP_ENABLE_TO_UART
-  if (!wallet_nvs_initialized.load() ||
+  if (p4_storage_status() != P4StorageStatus::Ready ||
       trust_level(trust_state()) != TrustLevel::Verified ||
       esp_get_flash_encryption_mode() != ESP_FLASH_ENC_MODE_RELEASE)
     return false;

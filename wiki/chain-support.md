@@ -108,7 +108,9 @@ BEAM 的链上承诺隐藏金额，不代表设备无法核对自己派生的金
 `TOKEN` 是已登记的 EVM/TRC-20 代币合约，前提是所属网络本身可签名。
 `ADDRESS` 只能派生地址；`ABSENT` 表示这棵树里没有对应适配器。
 原链清单来自本脚本的 `REQUESTED`；资产与网络组合来自 `tools/requested_asset_networks.json`。
-SOL 支持原生转账、SPL Token 与 Token-2022 TransferChecked（Token-2022 显示扩展风险警告，拒绝 ATA 创建）；TRX 支持原生 TRX、TRC-10（已登记 id 带精度，未登记 id 只显示精确 base unit）、已登记 TRC-20 `transfer`/自转 `transferFrom`、≤64 字节可打印 memo（仅 owner 权限）；ATOM/OSMO/TIA 支持 Cosmos SDK 单笔 1..4 条 MsgSend（可选 memo、任意 denom；无固定精度的 denom 显示精确 base unit；无 IBC 报文/authz）；ZEC 仅透明地址 v4（t1 P2PKH 与 t3 P2SH-P2PK 输入，多签与其它 redeem 形式拒绝）。SIGN 不代表该链全部交易类型。
+SOL 支持原生转账、SPL Token 与 Token-2022 TransferChecked（Token-2022 显示扩展风险警告，拒绝 ATA 创建）；TRX 支持原生 TRX、TRC-10（已登记 id 带精度，未登记 id 只显示精确 base unit）、已登记 TRC-20 `transfer`/自转 `transferFrom`、≤64 字节可打印 memo（仅 owner 权限）；ATOM/OSMO/TIA 支持 Cosmos SDK 单笔 1..4 条 MsgSend（可选 memo、任意 denom；无固定精度的 denom 显示精确 base unit；无 IBC 报文/authz）。SIGN 不代表该链全部交易类型。
+
+ZEC 支持 [NU8 透明 v5 交易](Chain-Payloads-zh#zcash)，收款路径为 `m/44'/133'/account'/0/index`。签名输入限 `t1` P2PKH 和单钥 `t3` P2SH-P2PK。ZERO 使用币种编号 `323`，两条链的透明地址前缀相同。
 Starknet 使用 Cairo 而非 EVM，Aptos/Sui/TON/NEAR 也不是 EVM；它们需要各自独立的交易适配器，不应以 EVM profile 冒充。Starknet 已接入自研 Stark 曲线、Pedersen/Poseidon、Stark ECDSA 与 Cairo v3 交易哈希（`StarknetCrypto.cpp`），并由 `StarknetTransaction.cpp` 只准入 `deploy_account` 与「单笔 ERC-20 `transfer`」两种 v3 交易：账户地址由设备用 class hash、salt 与单公钥构造参数重算 SNIP-5 地址，链 ID 钉死 `SN_MAIN`，多调用账户、`declare`、paymaster、多签与非主网一律拒绝。
 XLM 已接入主网 XDR Payment/CreateAccount、SEP-0005 地址和 memo/发行者审阅；范围见 stellar-signing.md。NFT ABI 解析器不等于已准入 NFT 合约，实际缺口见 adapter-status.md。
 
@@ -121,7 +123,7 @@ XLM 已接入主网 XDR Payment/CreateAccount、SEP-0005 地址和 memo/发行�
 | QRL | SIGN | qrl（v1 原生转账；一次一叶，NVS 预留）、qrl2（v2 动态费信封，ML-DSA-87） |
 | APT | SIGN | apt（原生转账；BCS RawTransaction） |
 | STRK | SIGN | stark（Stark 曲线账户；Cairo v3 `deploy_account` 与 1–4 笔 ERC-20 `transfer`，地址按 SNIP-5 用 class hash/constructor 现算；金额默认 base unit 原文，登记过的代币才换算并标注未核验） |
-| ZEC | SIGN | zec |
+| ZEC | SIGN | zec（NU8，透明 v5，ZIP-244，分支 ID `0x42e13092`） |
 | ZER | SIGN | zer（ZERO，透明 t1/t3；ZIP-243，COSMOS epoch 分支 ID `0x7361707a`） |
 | DASH | SIGN | dash（type-0 P2PKH 普通支付，主网摘要向量锚定；特殊交易类型与 InstantSend 锁状态由手机侧判断） |
 | RVN | SIGN | rvn |

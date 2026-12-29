@@ -15,7 +15,8 @@
 | `btc44`                                                                          | BIP44                   | P2PKH、legacy sighash，legacy 输入需要 `non_witness_utxo`                                                                                             |
 | `btc86`                                                                          | BIP86                   | P2TR key-path、`SIGHASH_DEFAULT`/`ALL`、无脚本树                                                                                                      |
 | `prl`                                                                            | BIP86                   | Pearl 主网，只支持 Taproot key-path；不做 P2MR、XMSS 或脚本路径                                                                                       |
-| `zec` | BIP44 | NU7 v5 透明交易、ZIP-244、t1 P2PKH 与 t3 P2SH-P2PK |
+| `zec` | `m/44'/133'/account'/change/i` | [NU8 透明 v5](Chain-Payloads-zh#zcash)，ZIP-244，分支 `0x42e13092`。收款为 `t1`，可花费 P2PKH 和单钥 P2SH-P2PK 输入 |
+| `zer` | `m/44'/323'/account'/change/i` | ZERO 透明 v4，ZIP-243，分支 `0x7361707a`。与 ZEC 共用 `t1`、`t3` 前缀，请核对网络和路径 |
 | `dash`                                                                           | BIP44                   | 专用适配器：type-0 普通支付、legacy 摘要、P2PKH/P2SH 输出；每个输入带资助交易，手续费是算出来的而不是主机给的；InstantSend 意图会显示，锁离线不可验证 |
 | `kas`                                                                            | BIP44                   | BIP340 Schnorr、v0 交易、`SIGHASH_ALL`、KIP-0009 mass                                                                                                 |
 | `ltc`、`ltc49`、`ltc84`、`doge`、`rvn`、`vtc*`、`btg*`、`dgb*`、`grs*`、`axe` 等 | 各自配置                | 核对过 sighash 家族的 UTXO 分叉：legacy、BIP143、`SIGHASH_FORKID`、Groestl-512                                                                        |

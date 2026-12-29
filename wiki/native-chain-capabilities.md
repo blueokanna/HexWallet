@@ -119,7 +119,7 @@ EVM domains use chain ID; Bitcoin-family address variants merge when coin type a
 | native:xrp | xrp | XRP | SIGN | Classic r-addresses; native Payment only; no issued currencies, paths, memos or partial payments |
 | native:xtz | xtz | XTZ | SIGN | Modern Ed25519 reveal and native implicit-account transfers; no KT1, FA tokens or NFT calls; branch origin unverified offline |
 | native:zano | zano | ZANO | ADDRESS | CryptoNote Zx address (prefix 0xc5); receive/address verification only - review and signing are not enabled |
-| native:zec | zec | ZEC | SIGN | NU7 v5 transparent ZIP-244 review and signing |
+| native:zec | zec | ZEC | SIGN | NU8 v5 transparent ZIP-244 review and signing (P2PKH and single-key P2SH-P2PK inputs) |
 | native:zeph | zeph | ZEPH | SIGN | Native ZPH-to-ZPH version 3, RingCT type 6, CLSAG; shared XMR spend/view derivation |
 | native:zer | zer | ZER | SIGN | v4 transparent ZIP-243 review and signing |
 | utxo:0:0:5 | btc, btc44, btc49 | BTC | SIGN | BIP49 nested SegWit PSBT signing (BIP143); BIP84 native SegWit PSBT signing (BIP143); P2PKH legacy sighash and BIP143 witness PSBT signing |

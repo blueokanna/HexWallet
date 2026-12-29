@@ -12,7 +12,7 @@
 
 | 项目 | 已有证据与可用范围 |
 | --- | --- |
-| Zcash | 图中的 v5 限制已过时。Zebra 7.1.0 的 NU7 regtest 在高度 106 和 107 确认 ZIP-244 透明付款，第二笔同时花费 P2PKH 和 P2SH 单公钥 `CHECKSIG`。屏蔽池、JoinSplit 及其他 P2SH redeem script 仍在范围外。[交易与区块](validation) |
+| Zcash | Zebra 8.0.1 在隔离 regtest 的高度 106 和 107 确认 NU8 v5/ZIP-244 透明付款，第二笔同时花费 P2PKH 和单钥 P2SH-P2PK 输出。当前不支持屏蔽池、统一地址、JoinSplit 或其他赎回脚本。[交易与区块](validation) · [地址测试](Testing-zh#zcash-与-zero) |
 | Peercoin | `ppc` 网络配置可编码 P2PKH 地址。`peercoin_sighash_all()` 对 v1/v2 的 `nTime` 和 v3 格式有专用测试。PPC 尚无钱包签名策略、设备交易审阅或节点付款回执。 |
 | Ethereum 未知 calldata | `evm_parse_for_review()` 先尝试结构化审阅，对支持原始审阅的载荷显示目标、原始数据、Keccak-256 和最高费用。屏幕原生币金额只表示 call value；代币转移或授权效果可能超出该金额。[手机协议](Phone-Link-zh) |
 | TRON | owner 权限的原生转账、TRC-10 和登记过的 TRC-20 有适配。NFT、批量调用、多合约交易和其他 permission ID 缺少可用的签名路径。 |

@@ -185,16 +185,9 @@
 // be re-derived from the chip datasheet pin table before first power-on; the
 // GPIO column itself is not stored anywhere inside the project file.
 //
-//   pad  7 SPI_CLK   pad 15 IRQ        pad 33 SW1  (user button)
-//   pad  8 SPI_MOSI  pad 16 VEN        pad 32 SW2
-//   pad 10 SPI_MISO  pad 17 EINK_CS    pad 31 SW3
-//   pad 14 SPI_NSS   pad 18 EINK_RST   pad 30 SW4
-//   pad 11 050_SDA   pad 19 EINK_BUSY  pad 35 BOOT strap
-//   pad 12 050_SCL   pad 20 EINK_DC    pad 34 DWL_REQ
-//   pad 13 050_RST   pad 22 BAT_ADC
-//
-// MIPI DSI (pads 35-40) carries no net on this revision: the 2.9" panel is the
-// SPI SSD1680-class part, so there is no DSI display path and none is compiled.
+// Package numbering: ESP32-P4 Series datasheet, section 2.2. GPIO34 and
+// GPIO35 are straps. Only configure DWL_REQ after the ROM has sampled them.
+// The display uses four-wire SPI. Its FPC alone cannot identify the controller.
 // ---------------------------------------------------------------------------
 #elif HEXWALLET_BOARD == HEXWALLET_BOARD_ESP32P4_EINK
 
@@ -205,16 +198,24 @@
 
 // 0: SSD1680 mono, 1: 2.9 inch 4-color, 2: SSD1680 V2, 3: HINK-E029A01.
 // SSD1680 partial refresh uses OTP or HEXWALLET_EPD_PARTIAL_LUT (159 bytes).
-// 4: E029A01N16C355 bring-up using the E029A01/SSD1608 family reference
-// differential waveform. Profile 3 retains the HINK A/0 full-only settings.
+// 3 and 4 (E029A01N16C355) use the HINK A/0 full-refresh sequence only.
 // Profile 1 additionally needs HEXWALLET_EPD_COLOR_INIT: the driver will not
 // invent the module's analogue settings.
 #ifndef HEXWALLET_EPD_PROFILE
+#if defined(ARDUINO_ARCH_ESP32) && HEXWALLET_ENABLE_LVGL
+#error "Board 7 requires an explicit HEXWALLET_EPD_PROFILE for the fitted panel"
+#endif
+// Non-display translation units and host tests do not select device hardware.
 #define HEXWALLET_EPD_PROFILE 0
+#endif
+#if (HEXWALLET_EPD_PROFILE == 3 || HEXWALLET_EPD_PROFILE == 4) && defined(HEXWALLET_EPD_PARTIAL_LUT)
+#error "No qualified differential waveform for this E029A01 assembly"
 #endif
 #if HEXWALLET_EPD_PROFILE == 1
 #ifndef HEXWALLET_EPD_COLORS
 #define HEXWALLET_EPD_COLORS 4
+#elif HEXWALLET_EPD_COLORS != 4
+#error "The four-color profile requires exactly 4 colors"
 #endif
 #elif HEXWALLET_EPD_PROFILE != 0 && HEXWALLET_EPD_PROFILE != 2 && HEXWALLET_EPD_PROFILE != 3 && HEXWALLET_EPD_PROFILE != 4
 #error "Unknown 2.9 inch panel profile"
@@ -281,7 +282,7 @@
 #define HEXWALLET_PIN_BUTTON_2 32  // pad 63, SW2
 #define HEXWALLET_PIN_BUTTON_3 31  // pad 61, SW3
 #define HEXWALLET_PIN_BUTTON_4 30  // pad 60, SW4
-#define HEXWALLET_PIN_USER_BUTTON 35  // BOOT (switch designator SW2), independent of the four application keys
+#define HEXWALLET_PIN_USER_BUTTON 35  // pad 66, BOOT (SW2), separate from the four key nets
 
 // R11/R12 on the BAT_ADC net are the same device id, i.e. an equal divider, so
 // the shared 1:2 scaling in read_battery_mv() is correct for this board.

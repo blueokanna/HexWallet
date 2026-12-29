@@ -3,14 +3,18 @@ param(
   [string]$ConfigFile,
   [string]$Lvgl = "$HOME/Arduino/libraries/lvgl",
   [string]$BuildDirectory,
-  [ValidateSet(8, 32)][int]$FlashSizeMiB = 32,
+  [ValidateSet(8, 32)][int]$FlashSizeMiB,
   [switch]$UsbSerialJtag,
+  [switch]$Ssd1680,
   [switch]$HinkE029A01,
   [switch]$E029A01N16C355,
   [ValidateSet(0, 1)][int]$EpdBusyActiveLevel
 )
 $ErrorActionPreference = 'Stop'
-if ($HinkE029A01 -and $E029A01N16C355) { throw 'Select one e-paper profile.' }
+if (!$PSBoundParameters.ContainsKey('FlashSizeMiB')) { throw 'Specify -FlashSizeMiB 8 or 32 from the external NOR identification.' }
+if (@($Ssd1680, $HinkE029A01, $E029A01N16C355 | Where-Object { $_.IsPresent }).Count -ne 1) {
+  throw 'Select exactly one fitted panel: -Ssd1680, -HinkE029A01 or -E029A01N16C355.'
+}
 $root = Split-Path -Parent $PSScriptRoot
 if (!$BuildDirectory) {
   $variant = 'hexwallet-p4-v3'
@@ -46,9 +50,10 @@ $esp32 = (($platforms -join "`n" | ConvertFrom-Json).platforms | Where-Object id
 if ($esp32.installed_version -ne '3.3.13') {
   throw "Board 7 requires esp32:esp32@3.3.13. Selected configuration reports '$($esp32.installed_version)'."
 }
-$fqbn = "esp32:esp32:esp32p4:ChipVariant=postv3,FlashSize=${FlashSizeMiB}M,PartitionScheme=min_spiffs,PSRAM=enabled"
+$fqbn = "esp32:esp32:esp32p4:ChipVariant=postv3,FlashSize=${FlashSizeMiB}M,FlashMode=dio,FlashFreq=80,PartitionScheme=min_spiffs,PSRAM=enabled"
 if ($UsbSerialJtag) { $fqbn += ',USBMode=hwcdc,CDCOnBoot=cdc' }
-$compilerFlags = '-DLV_CONF_INCLUDE_SIMPLE -DHEXWALLET_BOARD=7'
+$compilerFlags = "-DLV_CONF_INCLUDE_SIMPLE -DHEXWALLET_BOARD=7 -DHEXWALLET_FLASH_MIB=$FlashSizeMiB"
+if ($Ssd1680) { $compilerFlags += ' -DHEXWALLET_EPD_PROFILE=0' }
 if ($HinkE029A01) { $compilerFlags += ' -DHEXWALLET_EPD_PROFILE=3' }
 if ($E029A01N16C355) { $compilerFlags += ' -DHEXWALLET_EPD_PROFILE=4' }
 if ($PSBoundParameters.ContainsKey('EpdBusyActiveLevel')) {
@@ -72,13 +77,6 @@ if ((Get-FileHash $layout).Hash -ne (Get-FileHash (Join-Path $build 'partitions.
 $sdkConfig = Get-Content -LiteralPath (Join-Path $build 'sdkconfig')
 if ($sdkConfig -notcontains 'CONFIG_ESP32P4_REV_MIN_FULL=301' -or $sdkConfig -notcontains 'CONFIG_ESP32P4_REV_MAX_FULL=399') {
   throw 'Check board 7 image revision bounds against the selected SDK'
-}
-foreach ($name in 'HexWallet.ino.bootloader.bin', 'HexWallet.ino.bin') {
-  $image = [IO.File]::ReadAllBytes((Join-Path $build $name))
-  if ($image.Length -lt 24 -or $image[0] -ne 0xe9 -or (1 -shl ($image[3] -shr 4)) -ne $FlashSizeMiB -or [BitConverter]::ToUInt16($image,12) -ne 18 -or
-      [BitConverter]::ToUInt16($image,15) -ne 301 -or [BitConverter]::ToUInt16($image,17) -ne 399) {
-    throw "Unexpected chip or revision in $name"
-  }
 }
 & python (Join-Path $PSScriptRoot 'check_p4_image.py') $build $FlashSizeMiB
 if ($LASTEXITCODE) { throw 'Board 7 factory image validation failed' }

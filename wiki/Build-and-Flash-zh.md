@@ -57,18 +57,18 @@ python tools/check_esp32_image.py build/ci-s3-headless s3-headless
 
 ```powershell
 arduino-cli core install esp32:esp32@3.3.13
-./tools/build_p4_board.ps1
+./tools/build_p4_board.ps1 -FlashSizeMiB 8 -UsbSerialJtag -E029A01N16C355
 ```
 
 ### 构建检查
 
 CI 对四种配置校验镜像头中的芯片型号和 Flash 容量、二进制分区表、两个 OTA 槽、镜像摘要及合并镜像的组件偏移。Actions 摘要按包含文件头和填充字节的完整应用 `.bin` 计算每槽余量。7 号板由构建脚本直接执行校验。
 
-`arduino-cli compile` 通过 `--build-property compiler.{cpp,c}.extra_flags` 传递宏定义。使用 Arduino IDE 时，将相同参数写入 `HexWallet.ino` 同目录下的 `build_opt.h`。
+S3 和无屏配置通过 `--build-property compiler.{cpp,c}.extra_flags` 或 Arduino IDE 的 `build_opt.h` 传递宏定义。7 号板使用 `tools/build_p4_board.ps1`，由脚本同时设置分区选择、镜像生成规则和 `--wrap=nvs_flash_init` 链接参数。
 
 显示版命令同时启用 PSRAM：P4 使用 `PSRAM=enabled`，1 号 S3 AMOLED 使用 `PSRAM=opi`。P4 的 RGB565 完整帧需要 75,776 字节；板级分配器优先把显示缓冲放入 PSRAM，保留内部 RAM 给任务栈等用途。不能仅凭编译器的静态 RAM 统计判断运行时余量；实机仍需确认 PSRAM 初始化、最小空闲堆和任务栈高水位。无屏配置不依赖 PSRAM。
 
-上述命令保留 core 的 UART 串口配置。使用芯片原生 USB 接口运行 CLI 时，须在构建和上传的 FQBN 中追加 `CDCOnBoot=cdc`，并按实际 USB 控制器选择 `USBMode`。UART 构建成功不等于原生 USB CDC 已启用。
+COM6 对应命令通过 `-UsbSerialJtag` 启用 USB Serial/JTAG。原版 rev A 使用 UART0，省略该开关。其他板型使用原生 USB 时，在构建和上传的 FQBN 中追加 `CDCOnBoot=cdc`，并按实际 USB 控制器选择 `USBMode`。
 
 最关键的三个宏：
 
@@ -84,13 +84,18 @@ CI 对四种配置校验镜像头中的芯片型号和 Flash 容量、二进制�
 
 | 配置 | `tools/build_p4_board.ps1` 参数 | 输出目录 |
 | --- | --- | --- |
-| 32 MiB、SSD1680、UART | `-FlashSizeMiB 32` | `build/hexwallet-p4-v3` |
-| 8 MiB、SSD1680、UART | `-FlashSizeMiB 8` | `build/hexwallet-p4-v3-8mb` |
+| 32 MiB、SSD1680、UART | `-FlashSizeMiB 32 -Ssd1680` | `build/hexwallet-p4-v3` |
+| 8 MiB、SSD1680、UART | `-FlashSizeMiB 8 -Ssd1680` | `build/hexwallet-p4-v3-8mb` |
+| 8 MiB、HINK-E029A01、UART | `-FlashSizeMiB 8 -HinkE029A01` | `build/hexwallet-p4-v3-8mb-hink` |
 | 8 MiB、N16、USB Serial/JTAG | `-FlashSizeMiB 8 -UsbSerialJtag -E029A01N16C355` | `build/hexwallet-p4-v3-8mb-usb-n16c355` |
 
 两种布局的出厂镜像均为 8,388,608 字节，起始地址为 `0x0`，两个 OTA 槽分别从 `0x10000` 和 `0x410000` 开始，每槽 3,932,160 字节。8 MiB 布局的 LittleFS 位于 `0x7d0000`，容量为 128 KiB。32 MiB 布局的 LittleFS 位于 `0x800000`，容量为 24 MiB。预编译 SDK 生成的诊断镜像禁止写入认证凭据。
 
-U7 空焊时，ESP32-P4 仍可从 USB ROM 下载并运行内部 SRAM 诊断。普通钱包镜像需要外置 Flash 才能断电保存。P4 v3.1–v3.99 的板级探测命令见 [SRAM 诊断](../tools/p4_ram_probe/README.md)。
+ESP32-P4NRW32X 的 32 MB 指封装内 PSRAM。U7 容量以实装料号和稳定的 ROM `flash-id` 结果为准。脚本要求指定容量并选择一种面板，采用 DIO 80 MHz，核对引导程序和应用镜像头的 P4 修订范围 v3.1–v3.99。执行 `python tools/check_p4_image.py build/hexwallet-p4-v3-8mb-usb-n16c355 8` 可在本地复验，末尾参数为外置 NOR 容量，单位 MiB。
+
+Arduino 初始化 NVS 前，`P4Storage.cpp` 检查 NOR ID、物理容量、配置容量、七个分区的描述和当前运行槽。NVS 空间不足或版本不兼容时，拦截 Arduino 的自动擦除。检查失败、启动钩子缺失或 PSRAM 不可用时，钱包停止启动。保留原有数据，查明日志中的错误后再决定是否写入。8 MiB 板使用合并镜像会覆盖整个 LittleFS 分区。
+
+ROM 读取 U7 时应用尚未运行，U7 必须已供电。[历史 rev A 样板](validation#com6-bring-up)由 U1 焊盘 74 给 U7 供电，焊盘 73 给 PSRAM 输入供电。已有 USB 辅助启动记录，独立冷启动仍需电气验收。`start_p4_board7_usb.ps1` 在临时设置 LDO 前检查指定样板的芯片身份和校准字，仅适用于该板。若已接通 USB Serial/JTAG，U7 空焊时仍可运行 [SRAM 诊断](../tools/p4_ram_probe/README.md)。
 
 出厂镜像在 NVS、NVS 密钥和旧 SPIFFS 的位置也有填充字节，适用于空板。使用旧表的 32 MiB 板迁移时应保留这三个分区，在一次维护操作中分别写入 `0x2000` 的引导程序、`0x8000` 的分区表、`0xe000` 的 OTA 初始化数据和 `0x10000` 的应用。旧版第二槽从 `0x1f0000` 开始，仅 OTA 更新应用无法完成布局迁移。已启用安全启动或加密的设备须使用其配置对应的升级流程。迁移后的常规 OTA 只写非活动应用槽。若币种数据文件尚不存在，钱包读取旧 NVS 代币表，下次修改时写入 LittleFS。挂载失败时，仅在逐字节确认整个分区均已擦除后才会自动格式化。
 

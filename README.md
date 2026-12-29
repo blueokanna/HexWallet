@@ -24,7 +24,7 @@ HexWallet is offline transaction-review firmware for ESP32-P4 and ESP32-S3. It p
 
 | Component | Board 7 configuration |
 | --- | --- |
-| Processor and screen | ESP32-P4 post-v3, 2.9-inch e-paper and four application buttons. SSD1680 is the default display profile. The tested COM6 assembly uses E029A01N16C355 |
+| Processor and screen | ESP32-P4NRW32X with 32 MB in-package PSRAM, 2.9-inch e-paper and four application buttons. Select the fitted panel explicitly. The COM6 assembly carries E029A01N16C355 |
 | Peripherals | SE051C2HQ1 over I²C. The display and PN7161 share SPI clock and data on GPIO7/8. PN7161 uses GPIO9 for MISO. Chip selects are GPIO16 and GPIO13 respectively |
 | Flash | 8 MiB or 32 MiB external NOR with two OTA slots. The original PCB specifies 8 MiB at U7. Select the installed capacity at build time |
 | Asset registry | 80 pinned token records. The application can persist 64 additional user-declared records |
@@ -47,10 +47,12 @@ arduino-cli core install esp32:esp32@3.3.13
 git clone --depth 1 --branch v9.5.0 https://github.com/lvgl/lvgl.git build/lvgl
 $env:HEXWALLET_LVGL_DIR = (Resolve-Path build/lvgl).Path
 ./tools/prepare_lvgl.ps1 -Directory $env:HEXWALLET_LVGL_DIR
-./tools/build_p4_board.ps1 -Lvgl $env:HEXWALLET_LVGL_DIR -FlashSizeMiB 32
+./tools/build_p4_board.ps1 -Lvgl $env:HEXWALLET_LVGL_DIR -FlashSizeMiB 8 -UsbSerialJtag -E029A01N16C355
 ```
 
-Use `-FlashSizeMiB 8` for 8 MiB NOR. The COM6 assembly also requires `-UsbSerialJtag -E029A01N16C355`. The script writes each configuration to its own directory under `build/`. Both layouts produce an 8,388,608-byte factory image for blank boards. The script verifies chip revision, flash capacity, partitions, component offsets and the embedded ELF digest. Preserve NVS and its keys during component upgrades. [Build and flash](wiki/Build-and-Flash.md) · [Board pinouts](wiki/Boards-and-Display.md)
+The command builds the COM6 configuration locally. Confirm the external NOR capacity (`8` or `32` MiB), choose one of `-Ssd1680`, `-HinkE029A01` and `-E029A01N16C355`, and use `-UsbSerialJtag` only on assemblies wired for it. The script verifies the DIO 80 MHz headers, partition table, write offsets and image digests. **Reserve the merged 8 MiB image for blank boards.** It overwrites NVS, its keys and SPIFFS on both layouts, plus LittleFS on 8 MiB boards. [Build and flash](wiki/Build-and-Flash.md) · [Board pinouts](wiki/Boards-and-Display.md)
+
+**Before connecting the display**, disconnect power and check the FPC orientation and supply rails. The N16 profile uses the HINK A/0 room-temperature sequence at 2 MHz with OTP full refresh only. Its exact waveform and BUSY polarity still need physical confirmation. If RESET reads high when driven low, stop testing the panel. The [SRAM button test](tools/p4_ram_probe/README.md) checks GPIO30–33 and GPIO35 without configuring the display or writing flash.
 
 ## Validation scope
 
@@ -62,10 +64,16 @@ Use `-FlashSizeMiB 8` for 8 MiB NOR. The COM6 assembly also requires `-UsbSerial
 | Bitcoin and forks | 172 PSBT v0/v2 checks and 13 Taproot checks passed. Compatible nodes accepted payments for 106 configurations. Seven currency-native nodes confirmed 16 payments |
 | EVM | 82 native transfers on 62 network profiles matched ethers. A Chromium DApp discovered HexWallet through EIP-6963 and submitted an ETH transfer, Lido stake, Uniswap V2 swap and ERC-721 transfer. All four executed on a local Ethereum fork |
 | Solana, Aptos and Cosmos | Eight transactions executed in LiteSVM. An Aptos private validator confirmed a payment. Twenty-four two-recipient Cosmos transactions on six networks matched CosmJS byte for byte |
-| Zcash and ZERO | Native regtest nodes confirmed transparent ZEC NU7 v5/ZIP-244 and ZERO v4/ZIP-243 payments, including two-input spends |
+| Zcash and ZERO | Zebra 8.0.1 confirmed two transparent ZEC NU8 v5/ZIP-244 payments on private regtest, including a mixed `t1` and single-key `t3` spend. ZERO retains v4/ZIP-243. [Test procedure](wiki/Testing.md#zcash-and-zero) |
 | Ryo and Zano | With simulated approval and host signing, `ryod` confirmed two payments on a private fork at heights 133 and 134. A Zano test network confirmed two payments at heights 39 and 40. Recipient wallets recovered the amounts and payment IDs. [Receipts](wiki/validation.md) |
 
 Per-chain evidence identifies the verifier, network, operation and outcome. Hardware custody, physical approval through phone broadcast and third-party security review remain open. [Chain capabilities](wiki/Supported-Chains.md) · [Validation receipts](wiki/validation.md)
+
+### Zcash transparent addresses
+
+ZEC derives `t1` addresses from the wallet's compressed secp256k1 public keys at `m/44'/133'/account'/change/index`. Use `0` for receiving and `1` for change. ZERO uses coin type `323` and shares the `t1` and `t3` prefixes. Check the **network, full address and path** on the device. The receive command returns `t1`. Spending a `t3` output requires the matching single-key P2SH-P2PK redeem script. Shielded transfers and Unified Addresses are outside this adapter.
+
+[NU8](https://zips.z.cash/zip-0280) activated at mainnet height 3,685,000. Both the request and the v5 header must specify `0x42e13092`. The upgrade leaves the derivation path unchanged. Host tests use public keys and seeds published for testing. **Do not send funds to test addresses or use Board 7 for custody.** [Payload and limits](wiki/Chain-Payloads.md#zcash)
 
 ### Host checks
 

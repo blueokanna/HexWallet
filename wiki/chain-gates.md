@@ -15,7 +15,8 @@
 |---|---|---|
 | BTC / LTC / DOGE / DGB / BTG / NMC 等 UTXO | PSBT + legacy/BIP143/fork-id 摘要，官方向量 | `bitcoin-sighash`、`run_bitcoin_sighash_self_tests()` |
 | DASH | **两笔真实主网交易**的链上签名对本固件算出的摘要验签通过；合成向量逐字节复现 | `chain_probe dash-sign-selftest` |
-| ZEC / ZERO (t1/t3) | NU7 v5 与 ZERO v4 双输入交易经手机协议批准签名，与官方序列化、ZIP-244/243 摘要和 ethers 签名逐字节比对 | `tests/host/zcash_protocol_check.py` |
+| ZEC / ZERO (t1/t3) | 核对 BIP44 地址、显示与手机回复、NU8 v5 和 ZERO v4 双输入签名字节、ZIP-244 交易 ID，检查旧分支拒绝和审阅行数上限 | `tests/host/zcash_protocol_check.py` |
+| ZEC NU8 regtest | Zebra 8.0.1 在高度 104 到 105 切换分支，核对两笔交易的节点回执、输出金额、脚本和交易 ID | `tests/host/zcash_ledger_check.py` |
 | XMR | 官方/独立向量 + CLSAG、金额、view tag | `cryptonote-*` 系列 |
 | TRON / TRC-10 / TRC-20 | 主网交易样本 + `transferFrom` + memo | `tron` |
 | Cosmos (ATOM/OSMO/TIA) | 独立 protobuf+RFC6979 生成器复现全部旧向量后产出 v2/v3 | `chain_probe cosmos-sign-selftest` |

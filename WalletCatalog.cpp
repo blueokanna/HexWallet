@@ -107,7 +107,7 @@ namespace hexwallet
         {"dgb49", "DGB", "DigiByte Nested SegWit", 20, WalletCapabilityAddress, "dgb49", "P2SH-P2WPKH address and BIP143 signing"},
         {"dgb84", "DGB", "DigiByte Native SegWit", 20, WalletCapabilityAddress, "dgb84", "P2WPKH address and BIP143 signing"},
         {"nmc", "NMC", "Namecoin", 7, WalletCapabilityAddress, "nmc", "P2PKH address and Bitcoin-sighash signing"},
-        {"zec", "ZEC", "Zcash", 133, WalletCapabilityAddress | WalletCapabilityTransactionReview | WalletCapabilitySigning, "zec", "NU7 v5 transparent ZIP-244 review and signing"},
+        {"zec", "ZEC", "Zcash", 133, WalletCapabilityAddress | WalletCapabilityTransactionReview | WalletCapabilitySigning, "zec", "NU8 v5 transparent ZIP-244 review and signing (P2PKH and single-key P2SH-P2PK inputs)"},
         {"zer", "ZER", "ZERO", 323, WalletCapabilityAddress | WalletCapabilityTransactionReview | WalletCapabilitySigning, "zer", "transparent t1/t3 address; v4 transparent ZIP-243 review and signing (COSMOS branch id); shielded z-addresses are not supported"},
         {"firo", "FIRO", "Firo", 136, WalletCapabilityAddress | WalletCapabilityTransactionReview | WalletCapabilitySigning, "firo", "transparent P2PKH address and Bitcoin-sighash PSBT signing; no privacy (Lelantus/Spark) transactions"},
         {"qtum", "QTUM", "Qtum", 2301, WalletCapabilityAddress | WalletCapabilityTransactionReview | WalletCapabilitySigning, "qtum", "P2PKH address and Bitcoin/BIP143 PSBT signing; no Qtum EVM contract calls"},

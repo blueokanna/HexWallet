@@ -136,6 +136,24 @@ int main(int argc, char **argv)
   if (argc == 2 && !strcmp(argv[1], "catalog-addresses")) return check_catalog_addresses();
   if (argc >= 2 && !strcmp(argv[1], "phone-review")) return phone_review(argc, argv);
   if (argc == 2 && !strcmp(argv[1], "phone-app-pipe")) return phone_app_pipe();
+  if (argc == 4 && !strcmp(argv[1], "zec-receiver"))
+  {
+    // Public 32-byte root used by zcash-test-vectors/unified_address.py.
+    // Exercise the firmware's transparent child derivation only.
+    uint8_t seed[32];
+    for (size_t i = 0; i < sizeof(seed); ++i) seed[i] = static_cast<uint8_t>(i);
+    const auto *network = find_network_profile("zec");
+    const uint32_t account = static_cast<uint32_t>(strtoul(argv[2], nullptr, 10));
+    const uint32_t index = static_cast<uint32_t>(strtoul(argv[3], nullptr, 10));
+    HdPrivateNode master{};
+    DerivedAddress address{};
+    const bool ok = network && hd_private_from_seed(seed, sizeof(seed), &master) == WalletError::Ok &&
+        derive_address(master, nullptr, *network, account, 0, index, &address) == WalletError::Ok;
+    if (ok) printf("address=%s\npath=%s\n", address.address, address.path);
+    clear_derived_address(&address);
+    secure_zero(&master, sizeof(master));
+    return ok ? 0 : 1;
+  }
   if (argc == 3 && !strcmp(argv[1], "zec-v5-txid"))
   {
     uint8_t wire[kZcashMaxTransactionSize], digest[kSha256Size];

@@ -56,18 +56,16 @@ void board_power(bool on);
 // the reading is not available yet.
 uint16_t board_battery_millivolts();
 
-// Physical user button (BOOT on the ESP32 boards). Active-low, debounced by
-// the caller. Returns false when the board has no verified user button.
+// BOOT must first be released after reset. The caller times the USB hold.
 bool board_has_user_button();
 bool board_user_button_pressed();
 
-// Presence only: an I2C ACK or an open SDK transport, never device identity,
-// authenticated channel or key-custody attestation. Does not touch an open
-// SDK transport. Run diagnostics on the same serialized worker as SE sessions.
+// An ACK shows address presence only. A busy bus cannot confirm presence.
 enum class SecureElementProbeState : uint8_t {
   NotConfigured = 0,
   NoResponse,
   PresentUnverified,
+  Busy,
 };
 
 SecureElementProbeState board_secure_element_probe();
@@ -79,6 +77,9 @@ bool board_secure_element_atr(uint8_t *out, size_t capacity, size_t *size);
 // OV9281 presence probe over SCCB. Returns NotConfigured when the board
 // profile does not provide a camera transport.
 CameraProbeState board_camera_probe(CameraInfo *info = nullptr);
+// Capture keeps the bus reserved until the SCCB device is removed.
+class Wire1Lease;
+CameraProbeState board_camera_probe(const Wire1Lease &lease, CameraInfo *info);
 
 }  // namespace hexwallet
 

@@ -6,9 +6,7 @@
 本文描述 HexWallet 把手机当作“发请求的一方”、把硬件钱包当作“只做审阅与签名的一方”的完整协议。
 手机只拿到**公钥/地址**和**已签名的交易字节**；私钥、助记词、种子永不离开设备。
 
-> 现状：BTC/LTC/RVN 家族的 UTXO（PSBT）、EVM（EIP-155/1559 + 白名单合约）、Kaspa（BIP340 v0）、
-> Zcash（NU7 v5 透明 ZIP-244）以及 XMR（CryptoNote type-5/`kind=5`）已经走通
-> “手机请求 → 设备审阅 → 按键批准 → 设备签名 → 返回给手机”。
+> 历史主机测试曾覆盖 BTC/LTC/RVN、EVM、Kaspa、Zcash NU7 和 XMR 的请求、审阅、模拟批准与签名返回。当前 `zec` 已切换至 NU8 透明 v5/ZIP-244，旧分支请求会被拒绝。请按 [v2 手机协议](Phone-Link-zh)和[现行载荷](Chain-Payloads-zh#zcash)接入。
 
 ## 1. 传输层
 

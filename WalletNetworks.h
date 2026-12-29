@@ -155,6 +155,12 @@ namespace hexwallet
   extern const size_t kZcashNetworkPolicyCount;
   const ZcashNetworkPolicy *find_zcash_network_policy(const char *network_id);
 
+  // Only advertise BIP44 branches that the transparent signer can spend from.
+  constexpr bool zcash_transparent_change_valid(uint32_t change)
+  {
+    return change == 0 || change == 1;
+  }
+
   const NetworkProfile *find_network_profile(const char *id);
   bool network_supports_token_accounts(const NetworkProfile &network);
   bool network_supports_eip1559(const NetworkProfile &network);

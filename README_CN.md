@@ -24,7 +24,7 @@ HexWallet 是面向 ESP32-P4 和 ESP32-S3 的离线交易审阅固件。固件�
 
 | 部件 | 7 号板配置 |
 | --- | --- |
-| 处理器与屏幕 | ESP32-P4 post-v3、2.9 英寸墨水屏、四枚应用按键。默认屏幕配置为 SSD1680，COM6 实测板使用 E029A01N16C355 |
+| 处理器与屏幕 | ESP32-P4NRW32X，封装内含 32 MB PSRAM，配备 2.9 英寸墨水屏和四枚应用按键。构建时须明确指定面板，COM6 实测板使用 E029A01N16C355 |
 | 外设 | SE051C2HQ1 通过 I²C 连接。屏幕与 PN7161 共用 SPI 时钟和数据线 GPIO7/8，片选分别为 GPIO16、GPIO13。GPIO9 仅连接 PN7161 的 MISO |
 | Flash | 支持 8 MiB 或 32 MiB 外置 NOR，两种布局均含双 OTA 槽。原工程 U7 预留 8 MiB，构建时按实装容量选择 |
 | 资产登记 | 内置 80 条代币记录，应用最多另存 64 条用户声明的记录 |
@@ -47,10 +47,12 @@ arduino-cli core install esp32:esp32@3.3.13
 git clone --depth 1 --branch v9.5.0 https://github.com/lvgl/lvgl.git build/lvgl
 $env:HEXWALLET_LVGL_DIR = (Resolve-Path build/lvgl).Path
 ./tools/prepare_lvgl.ps1 -Directory $env:HEXWALLET_LVGL_DIR
-./tools/build_p4_board.ps1 -Lvgl $env:HEXWALLET_LVGL_DIR -FlashSizeMiB 32
+./tools/build_p4_board.ps1 -Lvgl $env:HEXWALLET_LVGL_DIR -FlashSizeMiB 8 -UsbSerialJtag -E029A01N16C355
 ```
 
-8 MiB NOR 使用 `-FlashSizeMiB 8`，COM6 实测板另需 `-UsbSerialJtag -E029A01N16C355`。脚本在 `build/` 下按配置分目录输出。两种布局的空板出厂镜像均为 8,388,608 字节。脚本校验芯片修订、Flash 容量、分区表、组件偏移及嵌入的 ELF 摘要。已有凭据的设备须按组件升级，保留 NVS 和密钥分区。[构建与刷写](wiki/Build-and-Flash-zh.md) · [引脚说明](wiki/Boards-and-Display-zh.md)
+以上命令仅在本地构建 COM6 对应的镜像。其他装配须核对外置 NOR 容量（`8` 或 `32` MiB），并从 `-Ssd1680`、`-HinkE029A01`、`-E029A01N16C355` 中选择一项。仅接通原生 USB Serial/JTAG 的板卡使用 `-UsbSerialJtag`。脚本校验 DIO 80 MHz 镜像头、分区表、写入偏移及镜像摘要。**8 MiB 合并镜像仅用于空板。** 两种布局都会覆盖 NVS、密钥和 SPIFFS，8 MiB 版还会覆盖 LittleFS。[构建与刷写](wiki/Build-and-Flash-zh.md) · [引脚说明](wiki/Boards-and-Display-zh.md)
+
+**接屏前先断电，核对排线方向及供电。** N16 档采用 HINK A/0 室温序列，SPI 为 2 MHz，仅启用 OTP 全刷。该型号的波形与 BUSY 极性仍待实物确认。若 RESET 驱低后仍读高，停止屏幕测试。[SRAM 按键诊断](tools/p4_ram_probe/README.md)可单独检查 GPIO30–33 和 GPIO35，全程不配置屏幕、不写 Flash。
 
 ## 验证范围
 
@@ -62,10 +64,16 @@ $env:HEXWALLET_LVGL_DIR = (Resolve-Path build/lvgl).Path
 | Bitcoin 及分叉 | 通过 172 项 PSBT v0/v2 检查和 13 项 Taproot 检查。106 个配置的付款进入兼容节点区块，7 种货币的原生节点共确认 16 笔付款 |
 | EVM | 62 个网络配置的 82 笔原生币转账与 ethers 签名一致。Chromium 中的 DApp 通过 EIP-6963 发现钱包并提交 ETH 转账、Lido 质押、Uniswap V2 兑换和 ERC-721 转账，四笔均在 Ethereum 本地分叉执行成功 |
 | Solana、Aptos 与 Cosmos | LiteSVM 执行 8 笔交易。Aptos 私有验证节点确认一笔付款。6 个 Cosmos 网络的 24 笔双收款人交易与 CosmJS 逐字节一致 |
-| Zcash 与 ZERO | 原生 regtest 节点分别确认 ZEC NU7 v5/ZIP-244 和 ZERO v4/ZIP-243 透明付款，包含双输入交易 |
+| Zcash 与 ZERO | Zebra 8.0.1 在隔离 regtest 上确认两笔 ZEC NU8 v5/ZIP-244 透明付款，其中一笔同时花费 `t1` 和单钥 `t3` 输出。ZERO 继续使用 v4/ZIP-243。[复验步骤](wiki/Testing-zh.md#zcash-与-zero) |
 | Ryo 与 Zano | 模拟批准并在主机签名后，`ryod` 在隔离分叉的高度 133、134 确认两笔付款，Zano 测试链在高度 39、40 确认两笔付款。收款钱包均读出金额和付款 ID。[交易回执](wiki/validation.md) |
 
 逐链记录列出验证器、网络、交易类型及结果。实卡托管、从设备确认到手机广播的实物验收，以及独立第三方安全审计仍待完成。[逐链能力表](wiki/Supported-Chains-zh.md) · [节点回执与验证记录](wiki/validation.md)
+
+### Zcash 透明地址
+
+ZEC 从钱包路径 `m/44'/133'/account'/change/index` 对应的 secp256k1 压缩公钥派生 `t1` 地址。`change=0` 用于收款，`change=1` 用于找零。ZERO 使用币种编号 `323`，与 ZEC 共用 `t1` 和 `t3` 前缀。请在设备上核对**网络、完整地址和路径**。收款指令返回 `t1`。花费 `t3` 输出需要与钱包密钥匹配的单钥 P2SH-P2PK 赎回脚本。当前不支持屏蔽交易或统一地址。
+
+[NU8](https://zips.z.cash/zip-0280) 在主网高度 3,685,000 激活。请求载荷和 v5 交易头都必须使用 `0x42e13092`，地址派生路径保持不变。主机测试使用公开测试种子。**请勿向测试地址转账，也不要用 7 号板保管真实资产。** [载荷与限制](wiki/Chain-Payloads-zh.md#zcash)
 
 ### 主机检查
 

@@ -2,9 +2,9 @@
 
 [中文](Secure-Element-zh) · [Home](Home)
 
-Status: implemented up to an authenticated channel and applet commands, host-tested against a mock
-transport, **not validated on a real card, and not a signing backend**. The wallet still derives and
-signs in MCU RAM, so the custody gate stays closed and device builds refuse to hold a wallet.
+Host tests cover the authenticated channel and selected applet commands. **Production sessions return `CustodyUnavailable`.** Non-exportable derivation and signing require integration and physical card acceptance.
+
+Board 7 shares Wire1 (GPIO10 SDA, GPIO11 SCL, 100 kHz) with the OV9281 control bus and RTC. The SDK passes address `0x90` and Wire uses the seven-bit address `0x48`. GPIO12 holds the unused ISO7816 reset input low. The T=1 interface reset uses I²C. An open SDK session holds the bus through teardown. A concurrent presence check reports `bus-busy`. An ACK establishes address presence only. After a partial transfer or uncertain write, close the affected session before attempting another exchange.
 
 ## What exists
 

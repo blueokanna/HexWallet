@@ -102,19 +102,41 @@ The 2026-12-12 host run used an Intel Core i7-11850H, MSVC 19.52.37029 `/O2` and
 | ECDSA P-256 | 1,854.2 ± 74.8 | 916.2 ± 89.7 | 50.59% |
 | BIP 340 | 1,719.9 ± 41.0 | 851.6 ± 29.1 | 50.49% |
 
+## Zcash and ZERO
+
+Build the native probe and install the locked Node dependencies as described in [Host checks](https://github.com/blueokanna/HexWallet#host-checks). Fetch the official [Zcash vectors](https://github.com/zcash/zcash-test-vectors/tree/78321beacb0e0477e33cd002b56585a107c2708c) once. Keep Python assertions enabled.
+
+```powershell
+$ref = 'build/ledger-tests/zcash-reference'
+git init $ref
+git -C $ref fetch --depth 1 https://github.com/zcash/zcash-test-vectors.git 78321beacb0e0477e33cd002b56585a107c2708c
+git -C $ref checkout --detach FETCH_HEAD
+$env:PYTHONPATH = (Resolve-Path $ref).Path
+$env:NODE_PATH = (Resolve-Path tests/host/protocol-oracles/node_modules).Path
+$probe = 'build/chain-native/Release/chain_probe.exe'
+& $probe zcash-sign-selftest
+python tests/host/zcash_protocol_check.py $probe
+```
+
+- **Address derivation** covers 36 P2PKH receivers from 12 accounts in `unified_address.json`. Only the transparent component is tested. Four additional `t1` addresses use a public BIP39 seed with a passphrase. For each network the test checks the phone response and display callback for seven valid paths, including the largest account and index (`2^31 − 1`), and four invalid paths.
+- **Review and signing** use ethers and the ZIP-244/243 reference code to check every signed byte. Tests fill all eight input slots and all 16 review rows with zero, one or eight P2SH inputs. The ninth input or seventeenth row must be refused. The suite also covers both envelope layouts, external and change keys, cancellation, expiry and field loss. A stale branch in either field, even if both agree, must fail before approval. The native self-test changes individual reviewed fields and verifies that signing failures clear the output buffer.
+- **Offline replay** reproduces both signed payments in `tests/host/protocol-oracles/zcash-nu8-regtest.json`. A wallet derived from the same mnemonic with a different passphrase must compute the same request hash and return `WrongWallet` with zero signed bytes. The 388-byte NU8 transaction from mainnet block 3,706,853 must give `6042e21e38ab33697492f800805a0ad7fb89fa29f5e6ee3267831521a475e4b7` in RPC order.
+- **Receive screen** checks run in `tests/host/ui_check.ps1`. The English and Chinese LVGL tests switch from `zec` to `zer`, check the network, address and path labels, then decode the QR with quirc from the final monochrome panel frame before and after scrolling. Both use account 0, external index 0 of the public phone fixture.
+
+For node acceptance, run `python tests/host/zcash_ledger_check.py <chain_probe> zec <zebrad>` where Python can launch both executables, with the same reference directories. [Zebra 8.0.1](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.1) provides Linux binaries. On WSL with Windows interoperability enabled, use the Windows probe path mounted in Linux and a Linux `zebrad`. The script starts a private regtest, switches from NU7 at height 104 to NU8 at 105 and checks two confirmed payments, including the exact mined bytes. Use `zer <zerod>` for ZERO v4 with its official parameter files. [Receipts and environment](validation) · [Payload](Chain-Payloads#zcash)
+
+**All test credentials are public. Never fund these addresses.** Hardware custody and physical approval require separate acceptance.
+
 ## Display and local approval
 
 `ui_check.ps1` uses patched LVGL 9.5.0, firmware `TrustAnchor.cpp` and Mbed TLS 3.6.5. The harness supplies deterministic test entropy and simulated display readiness. It traverses the LVGL labels in order and checks the review digest and visible code. Tests cover paging, initial Reject focus, the 750 ms hold on one input device, display readiness and single-use authorization.
 
 The tests change an amount, hide a recipient and replace the seal code directly on an existing page. Each attempt fails authorization. Restoring the amount or recipient after the failed attempt leaves the seal unusable. A separate test replaces one fingerprint digit after the hold and before the pairing callback. The callback receives a rejection.
 
-MSVC Release and Clang 22 ASan/UBSan each passed 12/12 tests. The 132 panel frames matched byte for byte across 66 states in both languages. ZXing decoded the expected receive address at three scroll positions per language. To repeat the comparison, prepare the [font source](https://github.com/blueokanna/HexWallet/blob/main/assets/fonts/README.md), set `HEXWALLET_LVGL_DIR` and use an x64 Visual Studio developer shell with Ninja and clang-cl on `PATH`.
+MSVC Release and Clang 22 ASan/UBSan each passed 17/17 tests. The 132 panel frames matched byte for byte across 66 states in both languages. ZXing decoded the expected receive address at three scroll positions per language. To repeat the comparison, prepare the [font source](https://github.com/blueokanna/HexWallet/blob/main/assets/fonts/README.md), set `HEXWALLET_LVGL_DIR` and use an x64 Visual Studio developer shell with Ninja and clang-cl on `PATH`.
 
 ```powershell
 ./tests/host/ui_check.ps1
-$rt = Join-Path ((clang-cl --print-resource-dir).Trim()) 'lib/windows'
-$env:LIB = "$rt;$env:LIB"
-$env:PATH = "$rt;$env:PATH"
 $san = '-fsanitize=address,undefined -fno-sanitize-recover=all'
 cmake -S tests/host/ui -B build/ui-sanitized22 -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo `
   -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl "-DLVGL_SOURCE_DIR=$env:HEXWALLET_LVGL_DIR" `
@@ -125,6 +147,23 @@ ctest --test-dir build/ui-sanitized22 --output-on-failure
 python -m pip install Pillow==12.3.0 zxing-cpp==2.3.0
 python tests/host/ui/export_panel.py build/ui-test/panel-frames build/gallery --compare build/ui-sanitized22/panel-frames
 ```
+
+## Board 7 startup and storage
+
+`p4_boot_8m` and `p4_boot_32m` exercise the firmware's startup hook with simulated ESP-IDF calls. They cover capacity mismatches, failed identification, missing and duplicate partitions, incorrect offsets, both running slots and NVS errors. Board tests also exercise held keys, chords, early confirmation, stale frames, RESET and BUSY faults and SPI chip selection. The PN7161 test injects stale notifications, invalid NCI responses and GPIO faults.
+
+The three `p4_probe_*` tests run the SRAM program with simulated USB and GPIO. They check five key transitions, bounce rejection, peripheral isolation, chip selection and the command bytes issued under RESET and BUSY faults. `p4_rom_check.ps1` uses an in-memory ROM register map to check chip identity, trim, readback, flash ID and reset order. It also checks rejected build and probe arguments.
+
+After [building both layouts](Build-and-Flash#flash-layout), run the following checks locally. They use simulated peripherals and NOR without opening a serial port.
+
+```powershell
+./tests/host/p4_rom_check.ps1
+python -m pip install littlefs-python==0.19.0
+python tests/host/p4_storage_check.py build/hexwallet-p4-v3-8mb-usb-n16c355
+python tests/host/p4_storage_check.py build/hexwallet-p4-v3
+```
+
+Each simulation replays 46 interrupted erase or write operations, checks the two OTA slot boundaries and verifies preservation of NVS, SPIFFS, keys and assets during component migration. The 32 MiB test reads back 17 MiB across the 24-bit address boundary. Physical qualification still requires independent cold starts, measured rail and FPC signals, visible frames, each button, RF operation and authenticated card transactions. See the [SRAM probe](../tools/p4_ram_probe/README.md) for isolated key testing.
 
 ## Independent audit harnesses
 

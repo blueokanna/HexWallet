@@ -32,6 +32,18 @@ if($LASTEXITCODE -ne 0){throw 'P4 disabled CLI compilation failed'}
 $displayFlags=@($flags | Where-Object { $_ -ne '-DHEXWALLET_ENABLE_LVGL=0' })
 $displayFlags+=@('-DHEXWALLET_ENABLE_LVGL=1','-DHEXWALLET_BOARD=7','-DLV_CONF_INCLUDE_SIMPLE',"-I$lv",
   "-I$coreCandidate/libraries/SPI/src","-I$coreCandidate/libraries/Wire/src")
+$peripherals = @('P4Storage.cpp','WalletNfcPort.cpp','HexWallet.ino')
+# The 3.3.10 compatibility SDK lacks the esp_cam_sensor and SCCB components.
+if ($coreVersion -eq '3.3.13') { $peripherals += 'CameraBackup.cpp' }
+foreach($name in $peripherals) {
+  # Compile the optional CSI branch for boards with a dedicated D-PHY rail.
+  # This flag is intentionally absent from the rev A firmware build.
+  $options = @('-DHEXWALLET_EPD_PROFILE=4','-DHEXWALLET_FLASH_MIB=8')
+  if ($name -eq 'CameraBackup.cpp') { $options += '-DHEXWALLET_CAMERA_DPHY_LDO_CHANNEL=3' }
+  & $compiler @displayFlags @options -x c++ -include Arduino.h -c (Join-Path $root $name) -o (Join-Path $out "board7-$name.o")
+  if ($LASTEXITCODE) { throw "P4 peripheral compilation failed: $name" }
+  Write-Host "${name}: P4 peripheral compilation passed"
+}
 foreach($profile in @(0,1,2,3,4)) {
   # A 4-color board must supply its own register table; pass one here so the
   # board-side wiring of HEXWALLET_EPD_COLOR_INIT is actually compiled.
@@ -43,5 +55,5 @@ foreach($profile in @(0,1,2,3,4)) {
   if($LASTEXITCODE -ne 0){throw "P4 display profile $profile failed"}
   Write-Host "P4 display profile $profile compiled"
 }
-& $compiler @displayFlags -x c++ -include Arduino.h -c (Join-Path $root 'WalletUi.cpp') -o (Join-Path $out 'WalletUi.o')
+& $compiler @displayFlags -DHEXWALLET_EPD_PROFILE=4 -x c++ -include Arduino.h -c (Join-Path $root 'WalletUi.cpp') -o (Join-Path $out 'WalletUi.o')
 if($LASTEXITCODE -ne 0){throw 'P4 LVGL UI compilation failed'}

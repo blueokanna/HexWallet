@@ -109,13 +109,15 @@ output_count * { u64 value, u16 script_version, u8 script_size + script }
 
 ## Zcash
 
-`zec inspect <payload-hex>` 支持两种 magic：`ZEC4` 和 `ZEC5`，整数小端：
+`zec inspect <payload-hex>` 和手机 `BEGIN_SIGN`（`zec`，`kind=4`）接受以下小端载荷。`ZEC4` 与 `ZEC5` 决定输入元数据的布局。ZEC 在两种布局下都要求使用**透明 v5 交易**。
+
+[NU8](https://zips.z.cash/zip-0280) 在主网高度 3,685,000 激活。载荷与 [v5 交易头](https://zips.z.cash/zip-0225) 中的分支 ID 都必须为 `0x42e13092`（小端字节 `92 30 e1 42`）。交易以 `05 00 00 80 0a 27 a7 26 92 30 e1 42` 开头。任一处或两处同时使用旧分支都会在批准前遭拒。手机应按当前网络重新构造请求。
 
 ```text
 "ZEC4" | "ZEC5"
 u32 branch_id
 u32 unsigned_transaction_size
-未签名 NU7 v5 交易字节      （每个 scriptSig 必须为空）
+未签名 NU8 v5 交易字节      （每个 scriptSig 必须为空）
 u8  input_count             （必须等于交易的 vin 数量）
 input_count * {
       u64 value, u8 script_size + scriptPubKey,
@@ -124,8 +126,12 @@ input_count * {
     }
 ```
 
-`ZEC4` 不能携带 P2SH prevout。`ZEC5` 给每个输入恰好加一条 redeem 记录；设备会用 t3 地址重新哈希它，
-并且只接受单钥 `CHECKSIG` 脚本。载荷必须在最后一个输入记录之后结束。载荷与交易头的分支 ID 均为 `0x77190ad9`。`zec sign <code>` 返回已签名 v5 交易，以及按节点 RPC 显示顺序编码的 ZIP-244 `txid`。[ZIP 259](https://zips.z.cash/zip-0259) · [ZIP 244](https://zips.z.cash/zip-0244)
+- `ZEC4` 只接受 P2PKH 输入。`ZEC5` 的每个输入都带赎回脚本长度。P2SH 的赎回脚本必须是 `21 <33 字节压缩公钥> ac`，其 HASH160 必须与前序输出中的脚本哈希一致。签名器沿 `m/44'/133'/account'/change/address_index` 逐个派生并核对输入密钥。`change=0` 用于收款，`1` 用于找零。账户和索引均须小于 `2^31`。
+- 按交易中的输入顺序提供前序输出的真实金额（单位为 zatoshi）和完整 `scriptPubKey`。离线设备据此计算手续费。手机需对照目标链核实这些记录及交易过期高度。载荷必须在最后一条记录之后结束。
+- 交易最多 4,096 字节、8 个输入，审阅最多 16 行。每个输出及每个 P2SH 输入各占一行。输出可支付给 `t1` 或 `t3`。审阅不完整、多签输入、屏蔽组件和尾随字节都会被拒绝。
+- 签名前，设备复核原始载荷的哈希，并从输出脚本重新计算每个显示地址。`zec sign <code>` 返回签名字节和按节点 RPC 显示顺序编码的 [ZIP-244](https://zips.z.cash/zip-0244) `txid`。手机 `RESULT` 返回签名字节。签名前后的 ZIP-244 `txid` 一致。
+
+ZERO 使用 `zer`、`kind=4`、币种编号 `323`、v4/ZIP-243 和载荷分支 `0x7361707a`。其 v4 交易头不含分支字段。[网络参数与验证](chain-protocols#zcash-zec-and-zero-zer)
 
 ## CryptoNote（Monero）
 

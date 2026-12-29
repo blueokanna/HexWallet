@@ -294,7 +294,8 @@ namespace hexwallet
       sizeof(kNetworkSigningPolicies) / sizeof(kNetworkSigningPolicies[0]);
 
   const ZcashNetworkPolicy kZcashNetworkPolicies[] = {
-      {"zec", 0x77190ad9, 21000000ULL * 100000000ULL}, // ZIP 259, NU7
+      // ZIP 280, mainnet height 3,685,000. NU8 retains transparent v5 (ZIP 244).
+      {"zec", 0x42e13092, 21000000ULL * 100000000ULL},
       {"zer", 0x7361707a, 17000000ULL * 100000000ULL},
   };
 
@@ -669,8 +670,10 @@ namespace hexwallet
     const NetworkProfile *bitcoin_sv = find_network_profile("bsv");
     const NetworkProfile *zcash = find_network_profile("zec");
     const ZcashNetworkPolicy *zcash_policy = find_zcash_network_policy("zec");
+    const NetworkSigningPolicy *zcash_signing = find_network_signing_policy("zec");
     const NetworkProfile *zero = find_network_profile("zer");
     const ZcashNetworkPolicy *zero_policy = find_zcash_network_policy("zer");
+    const NetworkSigningPolicy *zero_signing = find_network_signing_policy("zer");
     test_size = sizeof(test_address);
     if (peercoin == nullptr || address_p2pkh(peercoin->utxo, test_public_key, test_address, &test_size) != WalletError::Ok ||
         strcmp(test_address, "PKGSi8HTQzLx89rkZrRrVkPFjrcSC55NP9") != 0)
@@ -804,9 +807,16 @@ namespace hexwallet
         monero->cryptonote_integrated_prefix != 19 ||
         monero->cryptonote_subaddress_prefix != 42 ||
         zcash == nullptr || zcash->encoding != AddressEncoding::ZcashTransparent ||
+        zcash->derivation != DerivationStyle::Bip44 || zcash->bip_purpose != 44 ||
+        zcash->slip44_coin_type != 133 || zcash->derivation_coin_type != 133 ||
         zcash->alt_p2pkh_version != 0x1cb8 || zcash->alt_p2sh_version != 0x1cbd ||
-        zcash_policy == nullptr || zcash_policy->branch_id != 0x77190ad9 ||
+        zcash_signing == nullptr || zcash_signing->family != SighashFamily::ZcashZip244 ||
+        zcash_policy == nullptr || zcash_policy->branch_id != 0x42e13092 ||
+        zcash_policy->max_zats != 21000000ULL * 100000000ULL ||
         zero == nullptr || zero->encoding != AddressEncoding::ZcashTransparent ||
+        zero->derivation != DerivationStyle::Bip44 || zero->bip_purpose != 44 ||
+        zero->slip44_coin_type != 323 || zero_signing == nullptr ||
+        zero_signing->family != SighashFamily::ZcashZip243 ||
         zero->alt_p2pkh_version != 0x1cb8 || zero->alt_p2sh_version != 0x1cbd ||
         zero->derivation_coin_type != 323 || zero_policy == nullptr ||
         zero_policy->branch_id != 0x7361707a ||
