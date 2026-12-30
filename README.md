@@ -1,6 +1,6 @@
 # HexWallet
 
-[中文说明](README_CN.md) · [Documentation](wiki/Home.md) · [Validation records](wiki/validation.md) · [Four-screenshot review](wiki/Capability-Review.md)
+[中文说明](README_CN.md) · [Documentation](wiki/Home.md) · [Validation records](wiki/validation.md) · [Four-screenshot review](wiki/Capability-Review.md) · [Contributing](Contribution.md#contributing)
 
 HexWallet is offline transaction-review firmware for ESP32-P4 and ESP32-S3. It parses unsigned requests, displays the network, recipients, amounts and fees, and binds local approval to the reviewed request. The phone handles node access and broadcast.
 

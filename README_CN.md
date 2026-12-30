@@ -1,6 +1,6 @@
 # HexWallet
 
-[English](README.md) · [使用文档](wiki/Home-zh.md) · [验证记录](wiki/validation.md) · [四张原图逐项核对](wiki/Capability-Review-zh.md)
+[English](README.md) · [使用文档](wiki/Home-zh.md) · [验证记录](wiki/validation.md) · [四张原图逐项核对](wiki/Capability-Review-zh.md) · [参与贡献](Contribution.md#参与贡献)
 
 HexWallet 是面向 ESP32-P4 和 ESP32-S3 的离线交易审阅固件。固件解析未签名请求，在设备上显示网络、收款人、金额和费用，并将本地批准绑定到当次请求。手机负责访问节点和广播交易。
 
